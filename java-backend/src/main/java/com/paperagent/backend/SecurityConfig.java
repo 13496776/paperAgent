@@ -1,0 +1,73 @@
+package com.paperagent.backend;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.List;
+import javax.crypto.spec.SecretKeySpec;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.authentication.AbstractAuthenticationToken;
+import org.springframework.security.config.Customizer;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.oauth2.core.*;
+import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
+import org.springframework.security.oauth2.jwt.*;
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
+import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.data.redis.core.StringRedisTemplate;
+
+@Configuration
+class SecurityConfig {
+    @Bean PasswordEncoder passwordEncoder() { return new BCryptPasswordEncoder(); }
+
+    @Bean SecretKeySpec jwtSecret(@Value("${app.jwt-key}") String key) {
+        byte[] bytes = key.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length < 32) throw new IllegalStateException("CORECODER_JWT_KEY must contain at least 32 UTF-8 bytes");
+        return new SecretKeySpec(bytes, "HmacSHA256");
+    }
+
+    @Bean JwtEncoder jwtEncoder(SecretKeySpec key) {
+        return new NimbusJwtEncoder(new com.nimbusds.jose.jwk.source.ImmutableSecret<>(key));
+    }
+
+    @Bean JwtDecoder jwtDecoder(SecretKeySpec key, @Value("${app.issuer}") String issuer,
+            @Value("${app.audience}") String audience) {
+        NimbusJwtDecoder decoder = NimbusJwtDecoder.withSecretKey(key).macAlgorithm(MacAlgorithm.HS256).build();
+        OAuth2TokenValidator<Jwt> audienceValidator = token -> token.getAudience().contains(audience)
+                ? OAuth2TokenValidatorResult.success()
+                : OAuth2TokenValidatorResult.failure(new OAuth2Error("invalid_token"));
+        decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(JwtValidators.createDefaultWithIssuer(issuer), audienceValidator));
+        return decoder;
+    }
+
+    @Bean SecurityFilterChain security(HttpSecurity http, JdbcTemplate db, StringRedisTemplate redis) throws Exception {
+        http.csrf(csrf -> csrf.disable())
+            .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .authorizeHttpRequests(a -> a
+                .requestMatchers("/api/auth/register", "/api/auth/login", "/actuator/health").permitAll()
+                .requestMatchers("/api/admin/**").hasRole("ADMIN")
+                .anyRequest().authenticated())
+            .oauth2ResourceServer(o -> o.jwt(j -> j.jwtAuthenticationConverter(jwt -> {
+                String id = jwt.getSubject();
+                String jti = jwt.getId();
+                if (id == null || jti == null || !Boolean.TRUE.equals(redis.hasKey("auth:token:" + jti))) throw new org.springframework.security.authentication.BadCredentialsException("Invalid or revoked token");
+                List<String> roles;
+                try {
+                    roles = db.query("SELECT role FROM app_user WHERE id = ?::uuid AND enabled = TRUE",
+                            (rs, row) -> rs.getString(1), id);
+                } catch (org.springframework.dao.DataAccessException ex) {
+                    throw new org.springframework.security.authentication.BadCredentialsException("Invalid or revoked token");
+                }
+                if (roles.size() != 1) throw new org.springframework.security.authentication.BadCredentialsException("Invalid or revoked token");
+                return new JwtAuthenticationToken(jwt, List.of(new SimpleGrantedAuthority("ROLE_" + roles.getFirst())), id);
+            })));
+        return http.build();
+    }
+}

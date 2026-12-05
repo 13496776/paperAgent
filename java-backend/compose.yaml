@@ -1,0 +1,63 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: paperagent
+      POSTGRES_USER: paperagent
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD:?set DATABASE_PASSWORD}
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U paperagent -d paperagent"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  agent:
+    build:
+      context: ..
+      dockerfile: java-backend/Agent.Dockerfile
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      CORECODER_SQLITE_PATH: /data/papers.sqlite3
+      CORECODER_JWT_KEY: ${CORECODER_JWT_KEY:?set CORECODER_JWT_KEY}
+      CORECODER_JWT_ISSUER: paperagent
+      CORECODER_JWT_AUDIENCE: paperagent-web
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    volumes: [agent-data:/data]
+    depends_on:
+      redis:
+        condition: service_healthy
+  backend:
+    build: .
+    ports: ["127.0.0.1:8080:8080"]
+    environment:
+      DATABASE_URL: jdbc:postgresql://postgres:5432/paperagent
+      DATABASE_USER: paperagent
+      DATABASE_PASSWORD: ${DATABASE_PASSWORD:?set DATABASE_PASSWORD}
+      REDIS_HOST: redis
+      AGENT_URL: http://agent:8000
+      CORECODER_JWT_KEY: ${CORECODER_JWT_KEY:?set CORECODER_JWT_KEY}
+      CORECODER_JWT_ISSUER: paperagent
+      CORECODER_JWT_AUDIENCE: paperagent-web
+      BOOTSTRAP_ADMIN_USER: ${BOOTSTRAP_ADMIN_USER:-}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      agent:
+        condition: service_started
+volumes:
+  postgres-data:
+  redis-data:
+  agent-data:

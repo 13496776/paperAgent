@@ -1,0 +1,33 @@
+server:
+  port: 8080
+spring:
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    url: ${DATABASE_URL:jdbc:postgresql://localhost:5432/paperagent}
+    username: ${DATABASE_USER:paperagent}
+    password: ${DATABASE_PASSWORD}
+    hikari:
+      maximum-pool-size: 16
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      timeout: 2s
+  servlet:
+    multipart:
+      enabled: false
+app:
+  jwt-key: ${CORECODER_JWT_KEY}
+  issuer: ${CORECODER_JWT_ISSUER:paperagent}
+  audience: ${CORECODER_JWT_AUDIENCE:paperagent-web}
+  agent-url: ${AGENT_URL:http://localhost:8000}
+  admin-user: ${BOOTSTRAP_ADMIN_USER:}
+  admin-password: ${BOOTSTRAP_ADMIN_PASSWORD:}
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info

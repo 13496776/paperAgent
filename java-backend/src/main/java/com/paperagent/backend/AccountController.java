@@ -1,0 +1,106 @@
+package com.paperagent.backend;
+
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Size;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.ApplicationArguments;
+import org.springframework.boot.ApplicationRunner;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
+import org.springframework.security.oauth2.jwt.*;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
+
+@RestController
+class AccountController implements ApplicationRunner {
+    private final JdbcTemplate db;
+    private final PasswordEncoder passwords;
+    private final JwtEncoder encoder;
+    private final StringRedisTemplate redis;
+    private final String issuer, audience, adminUser, adminPassword;
+
+    AccountController(JdbcTemplate db, PasswordEncoder passwords, JwtEncoder encoder, StringRedisTemplate redis,
+        @Value("${app.issuer}") String issuer, @Value("${app.audience}") String audience,
+        @Value("${app.admin-user}") String adminUser, @Value("${app.admin-password}") String adminPassword) {
+        this.db = db; this.passwords = passwords; this.encoder = encoder; this.redis = redis;
+        this.issuer = issuer; this.audience = audience; this.adminUser = adminUser; this.adminPassword = adminPassword;
+    }
+
+    record Credentials(@Pattern(regexp = "[A-Za-z0-9_.-]{3,64}") String username,
+                       @Size(min = 12, max = 72) String password) {}
+    record User(String id, String username, String hash, String role, boolean enabled) {}
+
+    @Override public void run(ApplicationArguments args) {
+        if (adminUser.isBlank() && adminPassword.isBlank()) return;
+        if (!adminUser.matches("[A-Za-z0-9_.-]{3,64}") || adminPassword.length() < 12 || adminPassword.length() > 72)
+            throw new IllegalStateException("Invalid bootstrap administrator credentials");
+        db.update("INSERT INTO app_user(id, username, password_hash, role) VALUES (?, ?, ?, 'ADMIN') ON CONFLICT (username) DO NOTHING",
+                UUID.randomUUID(), adminUser, passwords.encode(adminPassword));
+    }
+
+    @PostMapping("/api/auth/register")
+    @ResponseStatus(HttpStatus.CREATED)
+    Map<String, String> register(@Valid @RequestBody Credentials input) {
+        UUID id = UUID.randomUUID();
+        try {
+            db.update("INSERT INTO app_user(id, username, password_hash, role) VALUES (?, ?, ?, 'USER')",
+                    id, input.username(), passwords.encode(input.password()));
+        } catch (DuplicateKeyException ex) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Username already exists");
+        }
+        return Map.of("id", id.toString(), "username", input.username());
+    }
+
+    @PostMapping("/api/auth/login")
+    Map<String, Object> login(@Valid @RequestBody Credentials input) {
+        List<User> users = db.query("SELECT id, username, password_hash, role, enabled FROM app_user WHERE username = ?",
+            (rs, n) -> new User(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getBoolean(5)), input.username());
+        if (users.isEmpty() || !users.getFirst().enabled() || !passwords.matches(input.password(), users.getFirst().hash()))
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Invalid credentials");
+        User user = users.getFirst();
+        Instant now = Instant.now();
+        String jti = UUID.randomUUID().toString();
+        JwtClaimsSet claims = JwtClaimsSet.builder().issuer(issuer).audience(List.of(audience)).subject(user.id())
+                .issuedAt(now).expiresAt(now.plusSeconds(3600)).id(jti).build();
+        String token = encoder.encode(JwtEncoderParameters.from(JwsHeader.with(MacAlgorithm.HS256).build(), claims)).getTokenValue();
+        redis.opsForValue().set("auth:token:" + jti, user.id(), Duration.ofHours(1));
+        return Map.of("accessToken", token, "expiresIn", 3600, "role", user.role());
+    }
+
+    @PostMapping("/api/auth/logout")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void logout(@AuthenticationPrincipal Jwt jwt) { redis.delete("auth:token:" + jwt.getId()); }
+
+    @GetMapping("/api/auth/me")
+    Map<String, Object> me(@AuthenticationPrincipal Jwt jwt) {
+        return db.queryForMap("SELECT id, username, role, enabled, created_at FROM app_user WHERE id = ?::uuid", jwt.getSubject());
+    }
+
+    @GetMapping("/api/admin/users")
+    List<Map<String, Object>> users(@RequestParam(defaultValue = "0") int page) {
+        if (page < 0 || page > 100000) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        return db.queryForList("SELECT id, username, role, enabled, created_at FROM app_user ORDER BY created_at DESC LIMIT 50 OFFSET ?", page * 50);
+    }
+
+    record UserStatus(boolean enabled) {}
+    @PatchMapping("/api/admin/users/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void setEnabled(@PathVariable UUID id, @RequestBody UserStatus status, @AuthenticationPrincipal Jwt actor) {
+        if (id.toString().equals(actor.getSubject()) && !status.enabled())
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Cannot disable your own account");
+        int updated = db.update("UPDATE app_user SET enabled = ? WHERE id = ?", status.enabled(), id);
+        if (updated == 0) throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+    }
+}
