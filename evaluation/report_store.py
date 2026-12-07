@@ -39,7 +39,7 @@ def brief(record):
     turns = []
     for t in record.get('turns', []):
         w = t.get('workflow') or {}
-        turns.append({'status': t.get('status'), 'workflow': {'tasks': [
+        turns.append({'status': t.get('status'), 'duration_seconds': t.get('duration_seconds'), 'workflow': {'tasks': [
             {'calls': [call(c) for c in task.get('calls', [])]} for task in w.get('tasks', [])]}})
     observation = record.get('observation')
     if observation is not None:

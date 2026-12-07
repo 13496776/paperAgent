@@ -3,6 +3,7 @@
 import argparse
 import getpass
 import json
+import math
 import os
 import sys
 import time
@@ -76,6 +77,16 @@ def metrics(records):
         if r.get('judge', {}).get('success') is None and any(
                 t.get('status') in ('failed', 'cancelled') for t in r.get('turns', [])):
             known_failed += 1
+    durations = [turn["duration_seconds"] for record in records for turn in record.get("turns", [])
+                 if isinstance(turn.get("duration_seconds"), (int, float)) and turn["duration_seconds"] >= 0]
+    successful_durations = [turn["duration_seconds"] for record in records for turn in record.get("turns", [])
+                            if turn.get("status") == "completed" and isinstance(turn.get("duration_seconds"), (int, float))
+                            and turn["duration_seconds"] >= 0]
+    def timing(values):
+        ordered = sorted(values)
+        return {"count": len(values), "mean_seconds": sum(values) / len(values) if values else None,
+                "p99_seconds": ordered[max(0, math.ceil(len(ordered) * .99) - 1)] if ordered else None}
+
     tool_count = {}
     for c in calls:
         item = tool_count.setdefault(c['name'], {'attempts': 0, 'completed': 0, 'failed': 0, 'other': 0})
@@ -84,6 +95,7 @@ def metrics(records):
     # Incomplete prior turns count against operational workflow completion, but
     # absent judge results are not silently interpreted as semantic failures.
     return {'cases_attempted': attempted,
+            'turn_latency_all': timing(durations), 'turn_latency_completed': timing(successful_durations),
             'target_workflow_completed_rate': fraction(sum(r.get('target_workflow', {}).get('status') == 'completed'
                                                             for r in records), attempted),
             'semantic_task_success_rate_judged_only': fraction(sum(r['judge']['success'] is True for r in judged), len(judged)),
@@ -172,6 +184,7 @@ def run_case(client, case, provider, llm, evidence):
     prefix = '/api/sessions/' + session
     for index, question in enumerate(case['user_turns']):
         item = {'turn': index + 1, 'question': question}
+        started = time.monotonic()
         try:
             if index == len(case['user_turns']) - 1 and case.get('compression_required'):
                 before = api(client, 'GET', prefix)
@@ -192,6 +205,7 @@ def run_case(client, case, provider, llm, evidence):
             except (httpx.HTTPError, ValueError):
                 item['status'] = 'unknown'
             # Never repeat a request whose outcome might be unknown.
+        item['duration_seconds'] = time.monotonic() - started
         record['turns'].append(item)
         if index == len(case['user_turns']) - 1:
             record['target_workflow'] = item.get('workflow') or {}
@@ -204,7 +218,7 @@ def run_case(client, case, provider, llm, evidence):
 
 def main():
     parser = argparse.ArgumentParser(description='自动重放中文多轮测试集，导出轨迹和指标')
-    parser.add_argument('--url', default='http://127.0.0.1:8000')
+    parser.add_argument('--url', default='http://127.0.0.1:8080')
     parser.add_argument('--provider', choices=['deepseek', 'openai'], default='deepseek')
     parser.add_argument('--dataset', type=Path, default=DEFAULT_DATASET)
     parser.add_argument('--evidence', type=Path, default=DEFAULT_EVIDENCE)

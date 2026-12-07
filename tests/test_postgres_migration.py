@@ -196,3 +196,85 @@ def test_flyway_schema_matches_agent_schema():
 
     migration = Path(__file__).resolve().parents[1] / "java-backend/src/main/resources/db/migration/V3__research_postgres.sql"
     assert migration.read_text(encoding="utf-8").strip() == SCHEMA.strip()
+
+
+def test_saved_sessions_survive_redis_expiry_and_are_isolated(tmp_path, dsn, monkeypatch):
+    monkeypatch.setenv("PAPER_WORKFLOW_RESULTS_PATH", str(tmp_path / "exports"))
+    cache = fakeredis.FakeRedis()
+    store = PostgresSessionStore(cache, dsn)
+    state = {"messages": [{"role": "user", "content": "研究问题"}], "summary_id": None, "status": "completed",
+             "workflow": {"id": "w1", "revision": 1, "question": "研究问题", "status": "completed"}}
+    lock = cache.lock(store._key("alice", "s1") + ":lock")
+    assert lock.acquire()
+    try:
+        store.save("alice", "s1", state, lock)
+    finally:
+        lock.release()
+    store.save_completed_workflow("bob", "old", {"id": "w2", "revision": 1, "question": "历史问题"})
+    cache.delete(store._key("alice", "s1"))
+    assert store.load("alice", "s1") == state
+    assert store.load("bob", "s1")["messages"] == []
+    assert store.list_sessions("alice")[0]["title"] == "研究问题"
+    assert store.list_sessions("bob")[0]["title"] == "历史问题"
+    assert store.list_sessions("other") == []
+
+
+def test_postgres_checkpoint_survives_cache_write_failure_and_lost_lock(tmp_path, dsn, monkeypatch):
+    monkeypatch.setenv("PAPER_WORKFLOW_RESULTS_PATH", str(tmp_path / "exports"))
+    cache = fakeredis.FakeRedis()
+    store = PostgresSessionStore(cache, dsn)
+    state = {"messages": [{"role": "user", "content": "first"}], "summary_id": None, "status": "running"}
+    lock = cache.lock(store._key("alice", "s") + ":lock")
+    assert lock.acquire()
+    original_save = SessionStore.save
+
+    def failed_cache(*args, **kwargs):
+        raise RuntimeError("cache write failed")
+
+    try:
+        monkeypatch.setattr(SessionStore, "save", failed_cache)
+        with pytest.raises(RuntimeError, match="cache write failed"):
+            store.save("alice", "s", state, lock)
+        assert store.load("alice", "s") == state
+        monkeypatch.setattr(SessionStore, "save", original_save)
+
+        class LostLock:
+            calls = 0
+
+            def owned(self):
+                self.calls += 1
+                return self.calls == 1
+
+        newer = {"messages": [{"role": "user", "content": "must roll back"}]}
+        with pytest.raises(RuntimeError, match="lock lost"):
+            store.save("alice", "s", newer, LostLock())
+        assert store.load("alice", "s") == state
+    finally:
+        lock.release()
+
+
+def test_active_legacy_session_can_be_discovered_from_export(tmp_path, dsn, monkeypatch):
+    import json
+
+    monkeypatch.setenv("PAPER_WORKFLOW_RESULTS_PATH", str(tmp_path / "exports"))
+    cache = fakeredis.FakeRedis()
+    store = PostgresSessionStore(cache, dsn)
+    workflow = {"id": "old-workflow", "revision": 1, "question": "早期会话", "status": "paused"}
+    store.save_workflow_json("alice", "old-session", workflow)
+    cache.set(store._key("alice", "old-session"),
+              json.dumps({"messages": [{"role": "user", "content": "早期消息"}], "workflow": workflow}))
+    assert store.list_sessions("alice")[0]["id"] == "old-session"
+    assert store.list_sessions("bob") == []
+    assert store.load("alice", "old-session")["messages"][0]["content"] == "早期消息"
+
+
+def test_new_empty_session_is_durable_and_listed(tmp_path, dsn, monkeypatch):
+    monkeypatch.setenv("PAPER_WORKFLOW_RESULTS_PATH", str(tmp_path / "exports"))
+    cache = fakeredis.FakeRedis()
+    store = PostgresSessionStore(cache, dsn)
+    created = store.create_session("alice")
+    assert created["id"]
+    assert store.list_sessions("alice")[0]["id"] == created["id"]
+    cache.delete(store._key("alice", created["id"]))
+    assert store.load("alice", created["id"])["status"] == "idle"
+    assert store.list_sessions("bob") == []

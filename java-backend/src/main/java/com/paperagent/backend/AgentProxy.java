@@ -19,7 +19,7 @@ import org.springframework.web.server.ResponseStatusException;
 @RestController
 class AgentProxy {
     private static final long MAX_BODY = 31L * 1024 * 1024;
-    private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+    private final HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(5)).build();
     private final Semaphore slots = new Semaphore(64);
     private final URI upstream;
 
@@ -29,7 +29,7 @@ class AgentProxy {
         this.upstream = upstream;
     }
 
-    @RequestMapping({"/api/sessions/**", "/api/corpus", "/api/corpus/**", "/api/settings", "/api/health"})
+    @RequestMapping({"/api/sessions", "/api/sessions/**", "/api/corpus", "/api/corpus/**", "/api/settings", "/api/health"})
     void proxy(HttpServletRequest request, HttpServletResponse response) throws IOException, InterruptedException {
         if (!Set.of("GET", "POST", "DELETE").contains(request.getMethod()))
             throw new ResponseStatusException(HttpStatus.METHOD_NOT_ALLOWED);

@@ -2,17 +2,17 @@
 
 # 论文研究工作台
 
-前端使用 Vue 3、TypeScript 和 Vite，后端使用 FastAPI。模型和工具调用沿用项目自定义接口，OpenAI 和 DeepSeek 使用兼容的聊天接口。
+前端使用 Vue 3、TypeScript 和 Vite，业务后端使用 Spring Boot，Agent 服务使用 FastAPI。模型和工具调用沿用项目自定义接口，OpenAI 和 DeepSeek 使用兼容的聊天接口。
 
-在项目根目录执行 `pip install -e '.[web,papers]'`。配置 Redis 的 `REDIS_URL`，设置 `CORECODER_JWT_KEY`、`CORECODER_JWT_ISSUER`、`CORECODER_JWT_AUDIENCE`，并由现有身份服务签发包含 `sub`、`iss`、`aud`、`iat` 和 `exp` 的 HS256 JWT。摘要数据库由 `CORECODER_SQLITE_PATH` 指定。设置 `OPENAI_API_KEY` 或 `DEEPSEEK_API_KEY`，可通过 `OPENAI_MODEL`、`DEEPSEEK_MODEL`、`OPENAI_BASE_URL`、`DEEPSEEK_BASE_URL` 覆盖默认设置。
+在项目根目录执行 `pip install -e '.[web,papers]'`。配置 Redis 的 `REDIS_URL`，设置 `CORECODER_JWT_KEY`、`CORECODER_JWT_ISSUER`、`CORECODER_JWT_AUDIENCE`，并由现有身份服务签发包含 `sub`、`iss`、`aud`、`iat` 和 `exp` 的 HS256 JWT。设置 PAPER_DATABASE_URL 连接 PostgreSQL；Compose 会自动配置数据库连接。设置 `OPENAI_API_KEY` 或 `DEEPSEEK_API_KEY`，可通过 `OPENAI_MODEL`、`DEEPSEEK_MODEL`、`OPENAI_BASE_URL`、`DEEPSEEK_BASE_URL` 覆盖默认设置。
 
-登录后可在“论文语料库”上传 PDF，系统提取文本并分块入库。也可在研究问题中要求在线检索，或要求导入 arXiv 论文。用户导入的论文按 JWT 用户 ID 隔离，论文元数据、页码和分块正文存于 `CORECODER_SQLITE_PATH`；向量持久化在 Chroma。也可按照 [论文语料说明](PAPER_QA.md) 创建共享 JSON 索引，并将 `PAPER_CORPUS_PATH` 指向该文件。首次使用会初始化嵌入模型和交叉编码器，可用 `PAPER_EMBED_MODEL`、`PAPER_RERANK_MODEL` 指向本地模型。
+登录后可在“论文语料库”上传 PDF，系统提取文本并分块入库。也可在研究问题中要求在线检索，或要求导入 arXiv 论文。用户导入的论文按 JWT 用户 ID 隔离，论文元数据、页码、分块正文和向量保存在 PostgreSQL，向量检索使用 pgvector。也可按照 [论文语料说明](PAPER_QA.md) 创建共享 JSON 索引，并将 `PAPER_CORPUS_PATH` 指向该文件。首次使用会初始化嵌入模型和交叉编码器，可用 `PAPER_EMBED_MODEL`、`PAPER_RERANK_MODEL` 指向本地模型。
 
 上传时可以选择多个 PDF，页面会逐个上传并显示导入、重复和失败状态；失败的文件可以再次尝试。批量上传从每个 PDF 读取元数据，手工补充的元数据只用于单篇上传。
 
-运行 `uvicorn corecoder.web:app --host 127.0.0.1 --port 8000`。在 `web` 目录运行 `npm ci` 和 `npm run dev`。页面输入 JWT 和会话 ID，生成计划并确认后执行。可用同一会话 ID 加载任务状态，已完成后可以提交修改要求。
+在 java-backend 目录配置 DATABASE_PASSWORD 和 CORECODER_JWT_KEY 后运行 docker compose up --build，访问 http://127.0.0.1:3000/ 登录或注册。侧栏列出该用户的会话，可新建、加载并继续已有会话。首次管理员账号为 admin，初始密码 admin0424，请在管理页面修改。
 
-Supervisor 根据问题生成依赖有序的任务，五类 worker 分别对应数据接入、推理分析、文献检索、生成交付和测评运维。文献检索 worker 支持本地论文清单与计数、语义检索及在线检索，数据接入 worker 支持从 arXiv 导入 PDF，测评 worker 支持标注指标计算。其他角色由模型进行文本分析，尚未接入图表视觉识别、代码执行、文件导出或运维部署工具。任务状态和工具调用结果存储在 Redis，最后一次读取或写入 24 小时后过期，会话较长时将旧对话摘要保存到 SQLite。已完成的研究结果、子任务输出和执行追踪按用户及会话归档到 `CORECODER_SQLITE_PATH` 指定的 SQLite 数据库。Redis 会话过期后，仍可用原会话 ID 加载最近一次归档的研究结果。未完成的任务和对话上下文随 Redis 会话过期，SQLite 中的结果及摘要会保留。归档功能上线前已完成的结果仍按原 Redis 会话的有效期保留。计划生成后等待用户确认；确认后页面显示提交中，并从后端同步工作流及子任务状态，连接失败时显示同步错误。会话 ID 在当前浏览器标签页中保留，刷新后可继续加载。执行过程中可请求暂停或取消，系统在当前模型或工具调用完成后处理请求。已保存的工具回执会在恢复时使用，结果不明的工具调用不会自动重复执行。
+Supervisor 根据问题生成依赖有序的任务，五类 worker 分别对应数据接入、推理分析、文献检索、生成交付和测评运维。文献检索 worker 支持本地论文清单与计数、语义检索及在线检索，数据接入 worker 支持从 arXiv 导入 PDF，测评 worker 支持标注指标计算。其他角色由模型进行文本分析，尚未接入图表视觉识别、代码执行、文件导出或运维部署工具。任务状态和工具调用结果保存在 PostgreSQL 会话检查点，Redis 保留 24 小时活动缓存和会话锁；会话较长时将旧对话摘要保存到 PostgreSQL。研究结果、子任务输出和执行追踪按用户及会话归档到 PostgreSQL。Redis 缓存过期后，新的会话检查点仍可从 PostgreSQL 恢复；旧版仅保存在 Redis 且已经过期的未归档会话无法恢复。计划生成后等待用户确认；确认后页面显示提交中，并从后端同步工作流及子任务状态，连接失败时显示同步错误。会话 ID 在当前浏览器标签页中保留，刷新后可继续加载。执行过程中可请求暂停或取消，系统在当前模型或工具调用完成后处理请求。已保存的工具回执会在恢复时使用，结果不明的工具调用不会自动重复执行。
 
 执行中的暂停与取消为协作式操作，不能强制中断正在进行的模型请求或工具调用。子任务使用受限工具列表，但尚未提供操作系统级沙箱或独立容器。模型输出及引用仍需核验。前后端和 Redis 的访问控制、传输加密和部署配置需要根据实际运行环境设置。
 
@@ -32,11 +32,11 @@ python run_paperagent.py --setup
 
 执行 `python run_paperagent.py`。首次运行会创建 `paperagent.config.json` 并提示编辑该文件。填写 `deepseek_api_key` 或 `openai_api_key`，以及 `embedding_model`、`reranker_model` 的本地路径或 Hugging Face 名称。JSON 中 Windows 路径使用正斜杠（例如 `D:/models/bge-m3`）或双反斜杠。配置文件包含密钥，已加入 `.gitignore`，请勿上传或分享。
 
-再次执行 `python run_paperagent.py`。脚本读取配置，生成本机 JWT，启动后端和前端，打开一次性本地登录链接并自动填入令牌。若浏览器未自动打开，可复制终端中的一次性链接；链接有效期为 10 分钟且只能使用一次。也可将终端中的备用令牌手动粘贴到“访问令牌”。默认优先使用已配置的 DeepSeek；仅配置 OpenAI 时默认选择 OpenAI，也可在网页手动切换。Ctrl+C 停止脚本启动的服务。令牌有效期为 24 小时；启动时生成新令牌，并将默认签名密钥保存在项目目录的 .paperagent-jwt-key 文件中供后续重启使用。
+设置 DATABASE_PASSWORD 后执行 python run_paperagent.py。脚本读取模型配置并启动 Docker Compose 服务，在浏览器打开登录页面。默认管理员账号为 admin，初始密码 admin0424，可通过 BOOTSTRAP_ADMIN_USER 和 BOOTSTRAP_ADMIN_PASSWORD 在首次创建前覆盖；已有账号不会被重置。Ctrl+C 停止本次启动的服务。
 
-这里的 24 小时从 JWT 签发时间开始计算，使用令牌不会自动延长有效期；10 分钟只限制一次性登录链接，并不限制换取后的 JWT。自行运行后端时由外部身份服务签发的 JWT，其有效期由签发方的 `exp` 决定，项目不会修改它。保管好 .paperagent-jwt-key 并随数据库备份，删除或更换密钥会使此前签发的令牌失效。设置 CORECODER_JWT_KEY 时以该环境变量为准。升级前未保存的旧签名密钥无法恢复，因此旧令牌需要重新获取。
+登录令牌有效期为一小时。脚本默认将签名密钥保存在 .paperagent-jwt-key；也可通过 CORECODER_JWT_KEY 配置。保管并备份密钥，更换密钥后需要重新登录。
 
-脚本使用已有 Redis。如果默认地址的 Redis 未运行且 Docker 可用，会启动一个本地 Redis 容器并在退出时停止，数据保存在 Docker 卷 `paperagent-redis-data`。使用其他 Redis 地址时需要自行启动该服务。执行 `python run_paperagent.py --check` 可运行 Python 测试和前端构建。Linux 或 macOS 也可使用此脚本，虚拟环境使用 `source .venv/bin/activate` 激活。
+Compose 为 PostgreSQL、Redis 和工作流导出配置持久卷。执行 `python run_paperagent.py --check` 可运行 Python 测试和前端构建。Linux 或 macOS 也可使用此脚本，虚拟环境使用 `source .venv/bin/activate` 激活。
 
 `chunk_size`、`chunk_overlap`、`rerank_threshold`、`retrieval_limit` 和 `retrieval_candidates` 可在配置中调整。环境变量优先于 JSON；更改后需重启服务。新参数作用于新导入的论文，已有分块不会自动重建。原始 PDF 未存储，相同文件重复上传会被去重；如要重新分块，可删除该论文后重新导入，或使用新 SQLite 文件。JSON 文件建库需重新执行 `corecoder --index-papers`。
 
@@ -60,7 +60,7 @@ python run_paperagent.py --setup
 
 达到检索预算时系统会尝试让模型基于已有证据给出部分结果，并标明工具预算耗尽；如果模型无法遵守无工具调用要求或模型请求失败，工作流仍会失败。正常模式可使用 `search_arxiv` 在线检索（可指定 `start` 和 `max_results`，上限 50），arXiv 请求在同一机器、同一操作系统用户且共享临时目录的进程之间串行；任一请求结束至少 3 秒后才开始下一次请求；search_arxiv 搜索调用另外默认在前一次搜索结束后等待至少 10 秒，重试也遵守这两项间隔。搜索等待期间其他 arXiv 请求仍可在满足 3 秒限制后执行。搜索间隔可在配置文件设置 arxiv_search_interval_seconds，或使用环境变量 PAPER_ARXIV_SEARCH_INTERVAL，数值须为不小于 3 的有限秒数。多机、不同用户或不共享临时目录的容器需要额外协调。测评模式仍禁用在线搜索和导入，以保持本地语料测试可比较。
 
-Web 会话最后一次访问或写入后在 Redis 保留 24 小时；完成一轮后若消息数超过 12，则把旧消息与已有摘要压缩为 SQLite 摘要，并保留最近 8 条消息（约 4 轮），失败时保留原消息。Supervisor 规划时读取摘要与最近 10 条消息（包括当前提问）；新 Worker 会接收摘要和最多 8 条之前的消息及依赖任务证据。当前没有给 Web 工作流设置统一的上下文 token 上限或自动 token 预算，模型服务仍可能拒绝过长上下文；任务状态、调用记录和工作流是结构化保存，但没有独立的结构化业务实体记忆库。
+Web 活动会话在 Redis 保留 24 小时，同时在 PostgreSQL 持久化检查点；完成一轮后若消息数超过 12，则把旧消息与已有摘要压缩为 PostgreSQL 摘要，并保留最近 8 条消息（约 4 轮），失败时保留原消息。Supervisor 规划时读取摘要与最近 10 条消息（包括当前提问）；新 Worker 会接收摘要和最多 8 条之前的消息及依赖任务证据。当前没有给 Web 工作流设置统一的上下文 token 上限或自动 token 预算，模型服务仍可能拒绝过长上下文；任务状态、调用记录和工作流是结构化保存，但没有独立的结构化业务实体记忆库。
 
 工作流的每次状态更新也会保存到 SQLite 数据库所在目录的 `workflow_results/`，每个工作流一个 JSON 文件。文件包含用户及会话 ID、问题、任务状态、模型消息、检索查询参数、工具返回片段、耗时、错误和最终结果。已有 SQLite 完成记录在会话存储初始化时补导出，未归档的历史任务无法补导。文件含研究内容，请妥善保管。直接被拒绝且未创建工作流的请求，其 HTTP 错误详情仍需从浏览器网络响应或日志查看。
 
@@ -77,3 +77,28 @@ Web 会话最后一次访问或写入后在 Redis 保留 24 小时；完成一�
 在研究问题中提出在线搜索，确认计划后工作流使用 search_online：默认先搜索 Paperlist，发生服务错误或没有匹配结果时转用 arXiv，并记录来源与切换原因。明确要求 arXiv 时直接使用 arXiv；Paperlist 的分页游标只用于继续查询 Paperlist。Paperlist 覆盖其收录的 AI 会议论文，结果范围与 arXiv 不同。可在环境变量 PAPERLIST_API_KEY 或本地 paperagent.config.json 的 paperlist_api_key 中配置密钥，修改后重启。密钥应通过环境设置或被忽略的本地配置填写，切勿写入版本库。Paperlist ID 与 arXiv ID 不同；明确请求导入时，arXiv 导入工具使用 arXiv ID。测评的本地模式不会启用在线搜索工具。意图识别依赖模型生成计划，请在执行前核对计划。
 
 明确要求保存 Paperlist 结果时，工作流可用 import_paperlist 按原始 Paperlist ID 使用已保存的搜索结果入库，无需再次联网；用户明确指定而会话没有对应结果的 ID 会通过 Paperlist 查询；只能导入本轮或本会话最近一次在线搜索返回的 ID，或用户明确写出的 ID。跨轮保存时可通过 list_paperlist_search_results 分页读取上一轮已完成搜索的 ID。摘要存在时建立摘要分块和向量索引，内容标记为 abstract；缺摘要时保存题录并标记为 metadata_only，不启动向量索引。这两种情况都没有导入 PDF 全文，页数保持未知；如需全文可上传 PDF。相同用户重复导入同一 Paperlist ID 不会新增记录，后续摘要可用于升级仅题录记录。Paperlist 条目与另行上传的 PDF 暂不跨来源自动去重。模型或索引加载失败时，题录已保存，可以按相同 ID 重试摘要索引。
+
+
+## 压测与评测
+
+使用独立测试账号和测试环境，先通过登录接口取得令牌并设置 PAPER_LOAD_TOKEN，不要将令牌写入仓库。以下为 Linux/macOS 的交互式示例，密码和令牌不会回显：
+
+    read -r -p "测试账号: " PAPER_LOAD_USERNAME
+    read -r -s -p "密码: " PAPER_LOAD_PASSWORD
+    echo
+    export PAPER_LOAD_USERNAME PAPER_LOAD_PASSWORD
+    PAPER_LOAD_TOKEN="$(python -c 'import os,httpx; r=httpx.post("http://127.0.0.1:8080/api/auth/login",json={"username":os.environ["PAPER_LOAD_USERNAME"],"password":os.environ["PAPER_LOAD_PASSWORD"]},trust_env=False); r.raise_for_status(); print(r.json()["accessToken"])')"
+    export PAPER_LOAD_TOKEN
+    unset PAPER_LOAD_PASSWORD
+
+限流读路径示例：
+
+    python evaluation/load_test.py --base-url http://127.0.0.1:8080 --scenario read --requests 140 --concurrency 20
+
+报告区分 200、429 与其他错误，列出全部请求及成功请求的平均耗时和 P99。计时从获得并发槽开始，不包含客户端排队时间。逐步提高并发与请求数，观察限流阈值、成功率和资源占用。默认每用户 60 秒 120 次、登录 IP 20 次、全局 1200 次，测试前应核实实际配置与此前计数。全局配额测试可将多个不同测试账号的令牌作为 JSON 数组放入 PAPER_LOAD_TOKENS，脚本轮流使用这些令牌；避免单账号配额先于全局配额触发。若要验证登录 IP 限流，在隔离环境使用不存在的测试账号，设置 PAPER_LOAD_USERNAME 和 PAPER_LOAD_PASSWORD，再运行 --scenario auth；该场景将预期的 401 计作已受理，将 429 单独计数。反向代理下来源 IP 可能是代理地址，需结合实际拓扑解释结果。
+
+真实工作流示例会发送模型调用、产生费用并写入测试会话：
+
+    python evaluation/load_test.py --base-url http://127.0.0.1:8080 --scenario workflow --question '总结这篇论文' --requests 10 --concurrency 2
+
+工作流耗时覆盖规划和执行 HTTP 请求，包含模型与检索等待；样本量小时 P99 的稳定性有限。评测运行器会记录每轮耗时，分开报告全部及完成轮次的平均值和 P99。corecoder.papers.evaluation 支持有标注样本的 Recall@5、MRR@5。现有数据集的相关文献未穷举，裁判模型和人工标注仍需独立复核，不能把空指标作为零或满分。

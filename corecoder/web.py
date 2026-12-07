@@ -397,6 +397,16 @@ def health():
     return {"status": "ok"}
 
 
+@app.post("/api/sessions", status_code=201)
+def create_session(user: str = Depends(current_user)):
+    return handle(lambda: get_store().create_session(user))
+
+
+@app.get("/api/sessions")
+def list_sessions(user: str = Depends(current_user)):
+    return handle(lambda: get_store().list_sessions(user))
+
+
 @app.get("/api/sessions/{session}")
 def get_session(session: str, user: str = Depends(current_user)):
     return handle(lambda: Supervisor(None, get_store()).get(user, session))

@@ -6,7 +6,7 @@ Vue → Spring Boot → FastAPI Agent。Spring Boot 负责用户注册、登录�
 
 技术选型包括 Java 21、Spring Boot 3、Spring Security、OAuth2 Resource Server JWT、Spring JDBC、Flyway、PostgreSQL、Redis、Docker Compose 和 Python FastAPI。数据库连接池由 HikariCP 提供。Java 虚拟线程适合等待上游 I/O 的请求，代理用信号量限制本实例并发，HTTP 客户端设置连接和调用超时。Redis Lua 在一个原子操作中检查并扣减全局、登录来源 IP 和已登录用户的固定窗口配额，多实例共享限额。现有工作流已经在 Agent 内实现计划、确认、暂停、取消和进度轮询。
 
-普通用户可以注册、登录、退出、访问自己的论文、会话和研究工作流。管理员可以分页查看账户与启停账户。账号禁用后，Java 在每次请求时检查数据库，令牌立即失效。用户名唯一，密码使用 BCrypt。初始化管理员只在配置了管理员名及密码时创建，后续启动不会覆盖现有账户。
+普通用户可以注册、登录、退出、访问自己的论文、会话和研究工作流。新会话检查点以 PostgreSQL 为准并使用 Redis 锁协调，Redis 缓存过期后仍可恢复最近上下文与摘要引用。管理员可以分页查看账户与启停账户。账号禁用或密码修改后，业务后端在每次请求时检查账户状态及令牌版本，旧令牌立即失效。用户名唯一，密码使用 BCrypt。首次启动默认创建 admin / admin0424，允许使用 BOOTSTRAP_ADMIN_USER 和 BOOTSTRAP_ADMIN_PASSWORD 覆盖。账号只在不存在时创建，重启不会重置已有密码；首次登录后请通过管理页面修改默认密码。
 
 ## 数据库与历史数据
 
@@ -22,7 +22,7 @@ SQLite 与 Chroma 的历史数据需要显式迁移。配置 PAPER_DATABASE_URL 
 export DATABASE_PASSWORD='替换为数据库密码'
 export CORECODER_JWT_KEY='替换为至少32字节的随机密钥'
 export BOOTSTRAP_ADMIN_USER='admin'
-export BOOTSTRAP_ADMIN_PASSWORD='替换为至少12字符的管理员密码'
+export BOOTSTRAP_ADMIN_PASSWORD='替换为至少8位、含字母和数字的管理员密码'
 export DEEPSEEK_API_KEY='按需配置'
 cd java-backend
 docker compose up --build
@@ -37,7 +37,7 @@ curl -X POST http://127.0.0.1:8080/api/auth/register -H 'Content-Type: applicati
 curl -X POST http://127.0.0.1:8080/api/auth/login -H 'Content-Type: application/json' -d '{"username":"researcher","password":"choose-a-long-password"}'
 ```
 
-登录返回 accessToken。将其填入现有 Vue 页面“访问令牌”，并将 Vite 的 /api 代理目标设为 http://127.0.0.1:8080。也可用 Authorization: Bearer <token> 调用现有 /api/corpus 和 /api/sessions 接口。退出调用 POST /api/auth/logout。管理接口 GET /api/admin/users?page=0 和 PATCH /api/admin/users/{uuid}，后者接收 {"enabled":false}。
+访问 http://127.0.0.1:3000/ 进入登录与注册页面，注册密码至少 8 位并包含字母和数字。登录后左侧显示本人历史会话。管理员可以分页查看用户、启用或停用账户、查看账号状态操作记录以及修改自己的密码。退出调用 POST /api/auth/logout。后端接口仍接受 Authorization: Bearer <token>。
 
 ## 限流与账户状态事件
 

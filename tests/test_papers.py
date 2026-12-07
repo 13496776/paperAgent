@@ -111,3 +111,16 @@ def test_duplicate_text_from_different_papers_is_preserved():
     results = Retriever(chunks, Embedding(), Scores()).retrieve("same")
     assert {item["paper_id"] for item in results} == {"a", "b"}
     assert len(results) == 2
+
+
+def test_retrieval_top_five_metrics_and_unlabeled_denominator():
+    from corecoder.papers.evaluation import evaluate
+
+    base = {"intent": "search", "expected_intent": "search", "query": "q", "expected_query": "q"}
+    result = evaluate([
+        {**base, "relevant_ids": ["a", "b"], "retrieved_ids": ["x", "a", "a", "y", "z", "b"]},
+        {**base, "relevant_ids": [], "retrieved_ids": ["a"]},
+    ])
+    assert result["recall_examples"] == 1
+    assert result["retrieval_recall_at_5"] == 0.5
+    assert result["retrieval_mrr_at_5"] == 0.5

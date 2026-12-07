@@ -103,6 +103,30 @@ class SessionStore:
             except WatchError as exc:
                 raise RuntimeError("session lock changed; refusing to save") from exc
 
+    def create_session(self, user):
+        session = uuid.uuid4().hex
+        lock = self.redis.lock(self._key(user, session) + ":lock", timeout=30, blocking_timeout=0, thread_local=False)
+        if not lock.acquire():
+            raise RuntimeError("Unable to create session")
+        try:
+            state = {"messages": [], "summary_id": None, "status": "idle"}
+            self.save(user, session, state, lock)
+        finally:
+            if lock.owned():
+                lock.release()
+        return {"id": session, "title": "未命名会话"}
+
+    def list_sessions(self, user):
+        with sqlite3.connect(self.sqlite_path) as db:
+            rows = db.execute("SELECT session, workflow FROM completed_workflows WHERE owner=? ORDER BY rowid DESC",
+                              (user,)).fetchall()
+        result = {}
+        for session, raw in rows:
+            if session not in result:
+                workflow = json.loads(raw)
+                result[session] = {"id": session, "title": workflow.get("question") or "未命名会话", "updated_at": 0}
+        return list(result.values())
+
     def archive(self, user, session, summary):
         snapshot = uuid.uuid4().hex
         with sqlite3.connect(self.sqlite_path) as db:

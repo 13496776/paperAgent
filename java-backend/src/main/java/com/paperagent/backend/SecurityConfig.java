@@ -25,6 +25,8 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 
 @Configuration
 class SecurityConfig {
+    record AccountAccess(String role, long version) {}
+
     @Bean PasswordEncoder passwordEncoder() { return new BCryptPasswordEncoder(); }
 
     @Bean SecretKeySpec jwtSecret(@Value("${app.jwt-key}") String key) {
@@ -55,6 +57,7 @@ class SecurityConfig {
         http.csrf(csrf -> csrf.disable())
             .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .authorizeHttpRequests(a -> a
+                .dispatcherTypeMatchers(jakarta.servlet.DispatcherType.ERROR).permitAll()
                 .requestMatchers("/api/auth/register", "/api/auth/login", "/actuator/health").permitAll()
                 .requestMatchers("/api/admin/**").hasRole("ADMIN")
                 .anyRequest().authenticated())
@@ -62,15 +65,20 @@ class SecurityConfig {
                 String id = jwt.getSubject();
                 String jti = jwt.getId();
                 if (id == null || jti == null || !Boolean.TRUE.equals(redis.hasKey("auth:token:" + jti))) throw new org.springframework.security.authentication.BadCredentialsException("Invalid or revoked token");
-                List<String> roles;
+                List<AccountAccess> accounts;
                 try {
-                    roles = db.query("SELECT role FROM app_user WHERE id = ?::uuid AND enabled = TRUE",
-                            (rs, row) -> rs.getString(1), id);
+                    accounts = db.query("SELECT role, auth_version FROM app_user WHERE id = ?::uuid AND enabled = TRUE",
+                            (rs, row) -> new AccountAccess(rs.getString(1), rs.getLong(2)), id);
                 } catch (org.springframework.dao.DataAccessException ex) {
                     throw new org.springframework.security.authentication.BadCredentialsException("Invalid or revoked token");
                 }
-                if (roles.size() != 1) throw new org.springframework.security.authentication.BadCredentialsException("Invalid or revoked token");
-                return new JwtAuthenticationToken(jwt, List.of(new SimpleGrantedAuthority("ROLE_" + roles.getFirst())), id);
+                Object versionClaim = jwt.getClaim("auth_version");
+                if (versionClaim != null && !(versionClaim instanceof Number))
+                    throw new org.springframework.security.authentication.BadCredentialsException("Invalid token version");
+                long tokenVersion = versionClaim == null ? 0 : ((Number) versionClaim).longValue();
+                if (accounts.size() != 1 || accounts.getFirst().version() != tokenVersion)
+                    throw new org.springframework.security.authentication.BadCredentialsException("Invalid or revoked token");
+                return new JwtAuthenticationToken(jwt, List.of(new SimpleGrantedAuthority("ROLE_" + accounts.getFirst().role())), id);
             })));
         http.addFilterBefore(new RateLimitFilter(redis, globalLimit, userLimit, authIpLimit, windowMillis),
                 org.springframework.security.web.access.intercept.AuthorizationFilter.class);

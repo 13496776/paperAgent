@@ -46,3 +46,8 @@ PostgreSQL 集成测试使用独立数据库：
     PAPER_TEST_POSTGRES_DSN="$PAPER_DATABASE_URL" python -m pytest tests/test_postgres_migration.py -q
 
 测试账号需允许创建临时 schema 和 pgvector 扩展。当前工作区仅包含环境演示时产生的空研究库，用户自己的历史库需要自行提供到运行迁移工具的机器。
+
+
+## 历史会话
+
+升级后的新会话会把最近上下文、摘要引用和工作流状态写入 PostgreSQL，会话列表按登录用户隔离。旧版已完成工作流可从迁移后的归档中列出；若旧活动会话仍在 Redis 中，且对应 workflow_results 文件保留了相同 owner 与 session，系统也可发现并加载它。旧版只保存在 Redis 中、已经过期且没有持久检查点的会话无法自动恢复。迁移时如果改变 owner，需要保留映射并在切换前完成活动任务；迁移工具不会重写 Redis 键或历史 JSON 文件。

@@ -27,8 +27,8 @@ app:
   issuer: ${CORECODER_JWT_ISSUER:paperagent}
   audience: ${CORECODER_JWT_AUDIENCE:paperagent-web}
   agent-url: ${AGENT_URL:http://localhost:8000}
-  admin-user: ${BOOTSTRAP_ADMIN_USER:}
-  admin-password: ${BOOTSTRAP_ADMIN_PASSWORD:}
+  admin-user: ${BOOTSTRAP_ADMIN_USER:admin}
+  admin-password: ${BOOTSTRAP_ADMIN_PASSWORD:admin0424}
 management:
   endpoints:
     web:

@@ -119,9 +119,9 @@ def main():
         return
     node = shutil.which("node")
     vite = ROOT / "web" / "node_modules" / "vite" / "bin" / "vite.js"
-    if not node or not vite.is_file():
-        raise RuntimeError("Install Node.js, then run: cd web && npm ci")
     if args.check:
+        if not node or not vite.is_file():
+            raise RuntimeError("Install Node.js, then run: cd web && npm ci")
         from corecoder.runtime_config import FIELDS
 
         test_env = os.environ.copy()
@@ -141,8 +141,6 @@ def main():
             output.write(EXAMPLE.read_text(encoding="utf-8"))
         print(f"Created {CONFIG}. Fill in an API key and model paths, then run this command again.")
         return
-    import jwt
-
     from corecoder.runtime_config import apply_runtime_config
 
     apply_runtime_config(CONFIG)
@@ -167,46 +165,25 @@ def main():
     arxiv_timeout = float(os.environ.get("PAPER_ARXIV_API_TIMEOUT", "20"))
     if not math.isfinite(arxiv_timeout) or arxiv_timeout <= 0:
         raise ValueError("arxiv_api_timeout_seconds must be positive and finite")
-    check_port(8000)
-    check_port(5173)
-    redis_name = None
-    backend = None
-    frontend = None
+    if not shutil.which("docker"):
+        raise RuntimeError("Install Docker with the Compose plugin before starting the workbench")
+    if not os.environ.get("DATABASE_PASSWORD"):
+        raise RuntimeError("Set DATABASE_PASSWORD before starting the workbench")
+    if "CORECODER_JWT_KEY" not in os.environ:
+        os.environ["CORECODER_JWT_KEY"] = local_jwt_key()
+    check_port(3000)
+    process = None
     try:
-        redis_name = ensure_redis(os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0"))
-        os.environ.setdefault("REDIS_URL", "redis://127.0.0.1:6379/0")
-        if "CORECODER_JWT_KEY" not in os.environ:
-            os.environ["CORECODER_JWT_KEY"] = local_jwt_key()
-        os.environ.setdefault("CORECODER_JWT_ISSUER", "paperagent-local")
-        os.environ.setdefault("CORECODER_JWT_AUDIENCE", "paperagent-web")
-        now = int(time.time())
-        token = jwt.encode({"sub": "local-user", "iss": os.environ["CORECODER_JWT_ISSUER"],
-                            "aud": os.environ["CORECODER_JWT_AUDIENCE"], "iat": now, "exp": now + 86400},
-                           os.environ["CORECODER_JWT_KEY"], algorithm="HS256")
-        bootstrap_code = secrets.token_urlsafe(32)
-        os.environ["PAPER_LOCAL_BOOTSTRAP_CODE"] = bootstrap_code
-        os.environ["PAPER_LOCAL_BOOTSTRAP_EXPIRES"] = str(time.time() + 600)
-        backend = subprocess.Popen([sys.executable, "-m", "uvicorn", "corecoder.web:app", "--host", "127.0.0.1",
-                                    "--port", "8000"], cwd=ROOT)
-        wait_for_http("http://127.0.0.1:8000/api/health", backend)
-        frontend = subprocess.Popen([node, str(vite), "--host", "127.0.0.1", "--port", "5173", "--strictPort"],
-                                    cwd=ROOT / "web")
-        wait_for_http("http://127.0.0.1:5173/", frontend)
-        login_url = "http://127.0.0.1:5173/#local-session=" + bootstrap_code
-        print("\nPaperAgent one-time sign-in link (valid for 10 minutes):", flush=True)
-        print(login_url, flush=True)
-        print("Alternatively, paste this local test token into the access token field:", flush=True)
-        print(token, flush=True)
-        print("Select the provider matching your API key. Press Ctrl+C to stop.", flush=True)
-        webbrowser.open(login_url)
-        while backend.poll() is None and frontend.poll() is None:
-            time.sleep(0.5)
-        raise RuntimeError("A service exited unexpectedly")
+        process = subprocess.Popen(["docker", "compose", "-f", str(ROOT / "java-backend" / "compose.yaml"),
+                                    "up", "--build"], cwd=ROOT)
+        wait_for_http("http://127.0.0.1:3000/", process, timeout=600)
+        print("PaperAgent is ready at http://127.0.0.1:3000/ . Press Ctrl+C to stop.", flush=True)
+        webbrowser.open("http://127.0.0.1:3000/")
+        exit_code = process.wait()
+        if exit_code:
+            raise RuntimeError(f"Compose exited with code {exit_code}")
     finally:
-        stop_process(frontend)
-        stop_process(backend)
-        if redis_name:
-            subprocess.run(["docker", "stop", redis_name], capture_output=True, check=False)
+        stop_process(process)
 
 
 if __name__ == "__main__":

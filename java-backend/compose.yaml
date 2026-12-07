@@ -53,14 +53,20 @@ services:
       CORECODER_JWT_KEY: ${CORECODER_JWT_KEY:?set CORECODER_JWT_KEY}
       CORECODER_JWT_ISSUER: paperagent
       CORECODER_JWT_AUDIENCE: paperagent-web
-      BOOTSTRAP_ADMIN_USER: ${BOOTSTRAP_ADMIN_USER:-}
-      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+      BOOTSTRAP_ADMIN_USER: ${BOOTSTRAP_ADMIN_USER:-admin}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-admin0424}
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
       agent:
+        condition: service_started
+  web:
+    build: ../web
+    ports: ["127.0.0.1:3000:80"]
+    depends_on:
+      backend:
         condition: service_started
 volumes:
   postgres-data:
