@@ -14,6 +14,7 @@ FIELDS = {
     "deepseek_base_url": "DEEPSEEK_BASE_URL",
     "openai_base_url": "OPENAI_BASE_URL",
     "redis_url": "REDIS_URL",
+    "database_url": "PAPER_DATABASE_URL",
     "sqlite_path": "CORECODER_SQLITE_PATH",
     "chroma_path": "PAPER_CHROMA_PATH",
     "chunk_size": "PAPER_CHUNK_SIZE",

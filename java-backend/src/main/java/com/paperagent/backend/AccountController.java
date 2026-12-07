@@ -2,6 +2,7 @@ package com.paperagent.backend;
 
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
 import java.time.Duration;
 import java.time.Instant;
@@ -38,8 +39,8 @@ class AccountController implements ApplicationRunner {
         this.issuer = issuer; this.audience = audience; this.adminUser = adminUser; this.adminPassword = adminPassword;
     }
 
-    record Credentials(@Pattern(regexp = "[A-Za-z0-9_.-]{3,64}") String username,
-                       @Size(min = 12, max = 72) String password) {}
+    record Credentials(@NotNull @Pattern(regexp = "[A-Za-z0-9_.-]{3,64}") String username,
+                       @NotNull @Size(min = 12, max = 72) String password) {}
     record User(String id, String username, String hash, String role, boolean enabled) {}
 
     @Override public void run(ApplicationArguments args) {
@@ -94,13 +95,28 @@ class AccountController implements ApplicationRunner {
         return db.queryForList("SELECT id, username, role, enabled, created_at FROM app_user ORDER BY created_at DESC LIMIT 50 OFFSET ?", page * 50);
     }
 
-    record UserStatus(boolean enabled) {}
+    record UserStatus(@NotNull Boolean enabled) {}
     @PatchMapping("/api/admin/users/{id}")
+    @Transactional
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    void setEnabled(@PathVariable UUID id, @RequestBody UserStatus status, @AuthenticationPrincipal Jwt actor) {
+    void setEnabled(@PathVariable UUID id, @Valid @RequestBody UserStatus status, @AuthenticationPrincipal Jwt actor) {
         if (id.toString().equals(actor.getSubject()) && !status.enabled())
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Cannot disable your own account");
-        int updated = db.update("UPDATE app_user SET enabled = ? WHERE id = ?", status.enabled(), id);
-        if (updated == 0) throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        List<Boolean> previous = db.query("SELECT enabled FROM app_user WHERE id = ? FOR UPDATE",
+                (rs, row) -> rs.getBoolean(1), id);
+        if (previous.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        if (previous.getFirst() == status.enabled()) return;
+        db.update("UPDATE app_user SET enabled = ? WHERE id = ?", status.enabled(), id);
+        db.update("INSERT INTO account_events(id, actor_id, user_id, enabled) VALUES (?, ?::uuid, ?, ?)",
+                UUID.randomUUID(), actor.getSubject(), id, status.enabled());
+    }
+
+    @GetMapping("/api/admin/account-events")
+    List<Map<String, Object>> accountEvents(@RequestParam(defaultValue = "0") int page) {
+        if (page < 0 || page > 100000) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        return db.queryForList("""
+                SELECT id, actor_id, user_id, enabled, created_at, published_at
+                FROM account_events ORDER BY created_at DESC, id DESC LIMIT 50 OFFSET ?
+                """, page * 50);
     }
 }

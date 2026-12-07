@@ -256,7 +256,7 @@ class ResearchTools:
         timeout = float(os.environ.get("PAPER_RETRIEVAL_TIMEOUT", "180"))
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("PAPER_RETRIEVAL_TIMEOUT must be positive and finite")
-        key = (os.environ.get("CORECODER_SQLITE_PATH", "corecoder-memory.sqlite3"),
+        key = (os.environ.get("PAPER_DATABASE_URL") or os.environ.get("CORECODER_SQLITE_PATH", "corecoder-memory.sqlite3"),
                getattr(self.retriever, "user", id(self.retriever)))
         wait = float(os.environ.get('PAPER_RETRIEVAL_LOCK_WAIT', '1'))
         if not math.isfinite(wait) or wait < 0:

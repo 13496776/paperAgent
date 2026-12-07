@@ -8,6 +8,12 @@ from corecoder.tools import ALL_TOOLS
 
 
 @pytest.fixture(autouse=True)
+def _legacy_storage_for_existing_tests(monkeypatch):
+    """The historical tests exercise the explicitly enabled SQLite compatibility path."""
+    monkeypatch.setenv("PAPER_LEGACY_SQLITE", "1")
+
+
+@pytest.fixture(autouse=True)
 def _checkpoints_isolated(tmp_path, monkeypatch):
     """Checkpoint persistence must never touch the real ~/.corecoder."""
     monkeypatch.setattr(checkpoints, "CHECKPOINTS_FILE", tmp_path / "checkpoints.json")

@@ -9,7 +9,7 @@
   "deepseek_base_url": "https://api.deepseek.com",
   "openai_base_url": "",
   "redis_url": "redis://127.0.0.1:6379/0",
-  "sqlite_path": "corecoder-memory.sqlite3",
+  "database_url": "host=127.0.0.1 port=5432 dbname=paperagent user=paperagent",
   "chunk_size": 1024,
   "chunk_overlap": 50,
   "rerank_threshold": 0.3,
@@ -19,6 +19,5 @@
   "retrieval_lock_wait_seconds": 1,
   "llm_timeout_seconds": 60,
   "arxiv_search_interval_seconds": 10,
-  "arxiv_api_timeout_seconds": 20,
-  "chroma_path": "paperagent-chroma"
+  "arxiv_api_timeout_seconds": 20
 }

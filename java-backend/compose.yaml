@@ -1,11 +1,12 @@
 services:
   postgres:
-    image: postgres:16
+    image: pgvector/pgvector:pg16
     environment:
       POSTGRES_DB: paperagent
       POSTGRES_USER: paperagent
       POSTGRES_PASSWORD: ${DATABASE_PASSWORD:?set DATABASE_PASSWORD}
     volumes: [postgres-data:/var/lib/postgresql/data]
+    ports: ["127.0.0.1:15432:5432"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U paperagent -d paperagent"]
       interval: 5s
@@ -26,7 +27,9 @@ services:
       dockerfile: java-backend/Agent.Dockerfile
     environment:
       REDIS_URL: redis://redis:6379/0
-      CORECODER_SQLITE_PATH: /data/papers.sqlite3
+      PAPER_DATABASE_URL: "host=postgres port=5432 dbname=paperagent user=paperagent"
+      PGPASSWORD: ${DATABASE_PASSWORD:?set DATABASE_PASSWORD}
+      PAPER_WORKFLOW_RESULTS_PATH: /data/workflow_results
       CORECODER_JWT_KEY: ${CORECODER_JWT_KEY:?set CORECODER_JWT_KEY}
       CORECODER_JWT_ISSUER: paperagent
       CORECODER_JWT_AUDIENCE: paperagent-web
@@ -35,6 +38,8 @@ services:
     volumes: [agent-data:/data]
     depends_on:
       redis:
+        condition: service_healthy
+      postgres:
         condition: service_healthy
   backend:
     build: .

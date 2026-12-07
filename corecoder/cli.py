@@ -128,8 +128,14 @@ def main():
             raise ValueError("Missing configuration: " + ", ".join(missing))
         if args.resume_pending == bool(args.prompt):
             raise ValueError("Use either -p MESSAGE or --resume-pending with --persistent-session")
-        store = SessionStore(redis.Redis.from_url(os.environ["REDIS_URL"]),
-                             os.environ.get("CORECODER_SQLITE_PATH", "corecoder-memory.sqlite3"))
+        dsn = os.environ.get("PAPER_DATABASE_URL")
+        if dsn:
+            from .postgres_session import PostgresSessionStore
+            store = PostgresSessionStore(redis.Redis.from_url(os.environ["REDIS_URL"]), dsn)
+        elif os.environ.get("CORECODER_SQLITE_PATH") and os.environ.get("PAPER_LEGACY_SQLITE") == "1":
+            store = SessionStore(redis.Redis.from_url(os.environ["REDIS_URL"]), os.environ["CORECODER_SQLITE_PATH"])
+        else:
+            raise RuntimeError("PAPER_DATABASE_URL is required; migrate the legacy SQLite database first")
         auth = JWTAuthenticator(os.environ["CORECODER_JWT_KEY"], os.environ["CORECODER_JWT_ISSUER"],
                                 os.environ["CORECODER_JWT_AUDIENCE"])
         result = PersistentAgent(agent, store, auth).run(os.environ["CORECODER_JWT"], args.persistent_session,

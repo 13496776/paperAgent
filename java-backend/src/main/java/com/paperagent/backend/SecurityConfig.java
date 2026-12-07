@@ -47,7 +47,11 @@ class SecurityConfig {
         return decoder;
     }
 
-    @Bean SecurityFilterChain security(HttpSecurity http, JdbcTemplate db, StringRedisTemplate redis) throws Exception {
+    @Bean SecurityFilterChain security(HttpSecurity http, JdbcTemplate db, StringRedisTemplate redis,
+            @Value("${app.rate-limit.global-per-window:1200}") int globalLimit,
+            @Value("${app.rate-limit.user-per-window:120}") int userLimit,
+            @Value("${app.rate-limit.auth-ip-per-window:20}") int authIpLimit,
+            @Value("${app.rate-limit.window-millis:60000}") long windowMillis) throws Exception {
         http.csrf(csrf -> csrf.disable())
             .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .authorizeHttpRequests(a -> a
@@ -68,6 +72,8 @@ class SecurityConfig {
                 if (roles.size() != 1) throw new org.springframework.security.authentication.BadCredentialsException("Invalid or revoked token");
                 return new JwtAuthenticationToken(jwt, List.of(new SimpleGrantedAuthority("ROLE_" + roles.getFirst())), id);
             })));
+        http.addFilterBefore(new RateLimitFilter(redis, globalLimit, userLimit, authIpLimit, windowMillis),
+                org.springframework.security.web.access.intercept.AuthorizationFilter.class);
         return http.build();
     }
 }

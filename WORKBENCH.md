@@ -1,3 +1,5 @@
+> PostgreSQL 配置及旧数据迁移见 [数据库迁移指南](POSTGRES_MIGRATION.md)。设置 PAPER_DATABASE_URL 后，论文、向量和工作流归档使用 PostgreSQL 与 pgvector。下文提及 SQLite、Chroma 和 sqlite_path 的内容描述历史兼容模式，该模式需显式设置 PAPER_LEGACY_SQLITE=1。
+
 # 论文研究工作台
 
 前端使用 Vue 3、TypeScript 和 Vite，后端使用 FastAPI。模型和工具调用沿用项目自定义接口，OpenAI 和 DeepSeek 使用兼容的聊天接口。

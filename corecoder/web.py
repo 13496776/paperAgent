@@ -63,7 +63,14 @@ def get_store():
     url = os.environ.get("REDIS_URL")
     if not url:
         raise RuntimeError("REDIS_URL is not configured")
-    return SessionStore(redis.Redis.from_url(url), os.environ.get("CORECODER_SQLITE_PATH", "corecoder-memory.sqlite3"))
+    dsn = os.environ.get("PAPER_DATABASE_URL")
+    if dsn:
+        from .postgres_session import PostgresSessionStore
+        return PostgresSessionStore(redis.Redis.from_url(url), dsn)
+    legacy_path = os.environ.get("CORECODER_SQLITE_PATH")
+    if legacy_path and os.environ.get("PAPER_LEGACY_SQLITE") == "1":
+        return SessionStore(redis.Redis.from_url(url), legacy_path)
+    raise RuntimeError("PAPER_DATABASE_URL is required; migrate the legacy SQLite database first")
 
 
 @lru_cache(maxsize=1)
@@ -78,7 +85,14 @@ def get_models():
 def corpus_store():
     from .papers.storage import CorpusStore
 
-    return CorpusStore(os.environ.get("CORECODER_SQLITE_PATH", "corecoder-memory.sqlite3"))
+    dsn = os.environ.get("PAPER_DATABASE_URL")
+    if dsn:
+        from .papers.postgres_storage import PostgresCorpusStore
+        return PostgresCorpusStore(dsn)
+    legacy_path = os.environ.get("CORECODER_SQLITE_PATH")
+    if legacy_path and os.environ.get("PAPER_LEGACY_SQLITE") == "1":
+        return CorpusStore(legacy_path)
+    raise RuntimeError("PAPER_DATABASE_URL is required; migrate the legacy SQLite database first")
 
 
 def import_arxiv(user, ident):
@@ -160,13 +174,19 @@ class UserRetriever:
         known = {paper["id"] for paper in papers}
         unknown_year_count = 0
         if year is not None:
-            with store._connect() as db:
-                unknown_year_count = db.execute("SELECT COUNT(*) FROM papers WHERE owner=? AND status!='deleting' AND year IS NULL", (self.user,)).fetchone()[0]
+            if hasattr(store, "unknown_year_count"):
+                unknown_year_count = store.unknown_year_count(self.user)
+            else:
+                with store._connect() as db:
+                    unknown_year_count = db.execute("SELECT COUNT(*) FROM papers WHERE owner=? AND status!='deleting' AND year IS NULL", (self.user,)).fetchone()[0]
         index = os.environ.get("PAPER_CORPUS_PATH")
         if index:
             if year is not None:
-                with store._connect() as db:
-                    known.update(row[0] for row in db.execute("SELECT id FROM papers WHERE owner=?", (self.user,)))
+                if hasattr(store, "paper_ids"):
+                    known.update(store.paper_ids(self.user))
+                else:
+                    with store._connect() as db:
+                        known.update(row[0] for row in db.execute("SELECT id FROM papers WHERE owner=?", (self.user,)))
             chunks = json.loads(Path(index).read_text(encoding="utf-8"))
             for chunk in chunks:
                 ident = chunk.get("paper_id")
@@ -253,16 +273,16 @@ class UserRetriever:
             progress("query_embedding", "编码查询向量")
         vector = embedding.encode([query], normalize_embeddings=True)[0]
         if progress:
-            progress("bm25", "SQLite 关键词检索")
+            progress("bm25", "关键词检索")
         lexical = store.lexical_search(self.user, query, candidates, paper_id=paper_id)
         if progress:
-            progress("vector_search", "Chroma 向量检索")
+            progress("vector_search", "向量检索")
         dense = store.vector_search(self.user, vector, candidates, paper_id=paper_id)
         keys = list(dict.fromkeys(lexical + dense))
         personal = store.chunks_for_keys(self.user, keys)
         ranked_lists = [[("personal", *item) for item in lexical], [("personal", *item) for item in dense]]
         chunks = {("personal", *key): {**chunk, "_scope": "personal"} for key, chunk in personal.items()}
-        # Shared JSON corpora retain their file-backed metadata and use a persistent Chroma index.
+        # Shared JSON corpora retain file-backed metadata and use the configured persistent vector index.
         if shared:
             if progress:
                 progress("bm25_shared", "共享语料关键词检索")
