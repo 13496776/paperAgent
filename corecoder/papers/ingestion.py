@@ -62,12 +62,15 @@ def _arxiv_operation(operation, *, search_interval=None):
         time.sleep(delay)
 
 
-def _retry_arxiv(operation):
+def _retry_arxiv(operation, *, retry_empty=False):
     """Retry read-only arXiv requests, including failures while streaming the PDF."""
     for attempt in range(3):
         try:
-            return operation()
-        except (httpx.TimeoutException, httpx.NetworkError, httpx.HTTPStatusError) as exc:
+            result = operation()
+            if not retry_empty or result or attempt == 2:
+                return result
+            time.sleep(2 ** attempt + random.uniform(0, 1))
+        except (httpx.TimeoutException, httpx.NetworkError, httpx.HTTPStatusError, ET.ParseError) as exc:
             response = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
             if response is not None and response.status_code not in (429, 500, 502, 503, 504):
                 raise
@@ -121,7 +124,7 @@ def extract_pdf(data, filename, *, title="", authors="", source="", doi="", ccf_
 
 
 
-def search_arxiv(query, client=None, *, start=0, max_results=10):
+def search_arxiv(query, client=None, *, start=0, max_results=10, retry_empty=False):
     if not isinstance(query, str) or not query.strip() or len(query) > 500:
         raise ValueError("query must contain 1–500 characters")
     if type(start) is not int or start < 0 or type(max_results) is not int or not 1 <= max_results <= 50:
@@ -135,9 +138,11 @@ def search_arxiv(query, client=None, *, start=0, max_results=10):
         response = request.get("https://export.arxiv.org/api/query", params={"search_query": "all:" + query,
                                "start": start, "max_results": max_results}, timeout=timeout, follow_redirects=False)
         response.raise_for_status()
-        return response
-    response = _retry_arxiv(lambda: _arxiv_operation(fetch, search_interval=interval))
-    return parse_arxiv_feed(response.content)
+        return parse_arxiv_feed(response.content)
+    try:
+        return _retry_arxiv(lambda: _arxiv_operation(fetch, search_interval=interval), retry_empty=retry_empty)
+    except ET.ParseError as exc:
+        raise RuntimeError("arXiv 返回无效的 Atom 数据") from exc
 
 
 def arxiv_api_timeout():

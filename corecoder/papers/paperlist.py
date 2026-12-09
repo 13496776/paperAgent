@@ -8,6 +8,7 @@ import httpx
 
 PAPERLIST_MCP_URL = "https://paperlist.ai/mcp"
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+PAPER_FIELDS = {"id", "title", "authors", "abstract", "url", "doi", "published_at", "conference", "paperlist_metadata"}
 
 
 def _rpc(client, headers, method, params, request_id=None):
@@ -117,12 +118,24 @@ def _normalize_paper(paper):
     except (ValueError, TypeError):
         valid_url = False
     authors = paper.get("authors")
+    names = []
+    if isinstance(authors, list):
+        for author in authors:
+            name = author if isinstance(author, str) else author.get("name") if isinstance(author, dict) else None
+            if isinstance(name, str) and name.strip():
+                names.append(name)
     doi = links.get("doi") or paper.get("doi")
+    existing = paper.get("paperlist_metadata")
+    metadata = dict(existing) if isinstance(existing, dict) else {}
+    metadata.update({key: value for key, value in paper.items() if key not in PAPER_FIELDS and value is not None})
+    # Results are data only. External links are retained as metadata and are never fetched here.
+    json.dumps(metadata, ensure_ascii=False, allow_nan=False)
     return {"id": paper["id"], "title": paper["title"],
-            "authors": [a for a in authors if isinstance(a, str)] if isinstance(authors, list) else [],
+            "authors": names,
             "abstract": paper.get("abstract") if isinstance(paper.get("abstract"), str) else "",
             "url": url if valid_url else "", "doi": doi if isinstance(doi, str) else "",
-            "published_at": paper.get("published_at"), "conference": paper.get("conference")}
+            "published_at": paper.get("published_at"), "conference": paper.get("conference"),
+            "paperlist_metadata": metadata}
 
 
 def search_paperlist(query, *, cursor=None, client=None):

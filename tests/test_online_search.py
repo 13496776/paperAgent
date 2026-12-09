@@ -11,7 +11,7 @@ from corecoder.persistent import SessionStore
 from corecoder.workflow.engine import ResearchTools, Supervisor
 
 
-def test_paperlist_preferred_and_explicit_arxiv():
+def test_arxiv_preferred_and_explicit_sources():
     calls = []
     def paperlist(query, *, cursor=None):
         calls.append(("paperlist", query, cursor))
@@ -21,33 +21,33 @@ def test_paperlist_preferred_and_explicit_arxiv():
         return [{"title": "Preprint"}]
     tools = ResearchTools(online_search=arxiv, paperlist_search=paperlist)
     result = tools.execute("retrieval", "search_online", {"query": "agents"})
-    assert result["source"] == "paperlist" and result["next_cursor"] == "next"
-    assert calls == [("paperlist", "agents", None)]
+    assert result["source"] == "arxiv" and result["next_cursor"] is None
+    assert calls == [("arxiv", "agents")]
     result = tools.execute("retrieval", "search_online", {"query": "agents", "source": "arxiv"})
     assert result["source"] == "arxiv" and calls[-1] == ("arxiv", "agents")
+    result = tools.execute("retrieval", "search_online", {"query": "agents", "source": "paperlist"})
+    assert result["source"] == "paperlist" and calls[-1] == ("paperlist", "agents", None)
     assert tools.execute("retrieval", "search_online", {"query": "agents", "cursor": "next"})["source"] == "paperlist"
 
 
-@pytest.mark.parametrize("failure", ["empty", "timeout", "key"])
-def test_paperlist_fallback_is_visible(failure):
+@pytest.mark.parametrize("failure", ["empty", "timeout"])
+def test_arxiv_fallback_is_visible(failure):
     calls, activities = [], []
     def paperlist(query, *, cursor=None):
         calls.append("paperlist")
-        if failure == "timeout":
-            raise httpx.ConnectTimeout("")
-        if failure == "key":
-            raise RuntimeError("请配置 PAPERLIST_API_KEY")
-        return {"papers": [], "next_cursor": None}
+        return {"papers": [{"id": "p1", "title": "Fallback"}], "next_cursor": None}
     def arxiv(query):
         calls.append("arxiv")
-        return [{"id": "2401.12345", "title": "Fallback"}]
+        if failure == "timeout":
+            raise httpx.ConnectTimeout("")
+        return []
     tools = ResearchTools(online_search=arxiv, paperlist_search=paperlist)
     result = tools.execute("retrieval", "search_online", {"query": "agents"},
                            progress=lambda stage, detail: activities.append(detail))
-    assert calls == ["paperlist", "arxiv"]
-    assert result["source"] == "arxiv" and result["papers"][0]["title"] == "Fallback"
-    assert "Paperlist" in result["fallback_reason"]
-    assert activities == ["在线搜索：Paperlist", "在线搜索：arXiv（备用）"]
+    assert calls == ["arxiv", "paperlist"]
+    assert result["source"] == "paperlist" and result["papers"][0]["title"] == "Fallback"
+    assert "arXiv" in result["fallback_reason"]
+    assert activities == ["在线搜索：arXiv", "在线搜索：Paperlist（备用）"]
 
 
 def test_cursor_failure_does_not_mix_sources():
@@ -66,7 +66,7 @@ def test_both_providers_failing_reports_both():
     def arxiv(query):
         raise httpx.ConnectTimeout("")
     tools = ResearchTools(online_search=arxiv, paperlist_search=paperlist)
-    with pytest.raises(RuntimeError, match="Paperlist.*arXiv.*ConnectTimeout"):
+    with pytest.raises(RuntimeError, match="arXiv.*ConnectTimeout.*Paperlist"):
         tools.execute("retrieval", "search_online", {"query": "agents"})
 
 
@@ -76,10 +76,10 @@ def test_web_tools_fall_back_without_paperlist_key(monkeypatch):
 
     monkeypatch.delenv("PAPERLIST_API_KEY", raising=False)
     monkeypatch.delenv("PAPER_EVALUATION_LOCAL_ONLY", raising=False)
-    monkeypatch.setattr("corecoder.papers.ingestion.search_arxiv", lambda query: [{"title": query}])
+    monkeypatch.setattr("corecoder.papers.ingestion.search_arxiv", lambda query, **kwargs: [{"title": query}])
     result = web.get_tools("alice").execute("retrieval", "search_online", {"query": "agents"})
     assert result["source"] == "arxiv" and result["papers"][0]["title"] == "agents"
-    assert "PAPERLIST_API_KEY" in result["fallback_reason"]
+    assert "fallback_reason" not in result
 
 
 def test_online_intent_workflow_and_legacy_tools(tmp_path):
@@ -113,7 +113,7 @@ def test_online_intent_workflow_and_legacy_tools(tmp_path):
     supervisor = Supervisor(Model(), store, tools)
     supervisor.start("alice", "session", "请在线搜索 agents 论文")
     result = supervisor.resume("alice", "session")
-    assert result["status"] == "completed" and calls == ["paperlist"]
-    assert any(activity["detail"] == "在线搜索：Paperlist" for activity in result["tasks"][0]["activities"])
+    assert result["status"] == "completed" and calls == ["arxiv", "paperlist"]
+    assert any(activity["detail"] == "在线搜索：Paperlist（备用）" for activity in result["tasks"][0]["activities"])
     assert tools.execute("retrieval", "search_arxiv", {"query": "legacy"}) == []
     assert tools.execute("retrieval", "search_paperlist", {"query": "legacy"})["papers"]

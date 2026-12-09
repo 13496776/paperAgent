@@ -77,6 +77,8 @@ class CorpusStore:
                 db.execute("ALTER TABLE papers ADD COLUMN provider TEXT NOT NULL DEFAULT ''")
             if "external_id" not in columns:
                 db.execute("ALTER TABLE papers ADD COLUMN external_id TEXT NOT NULL DEFAULT ''")
+            if "paperlist_metadata" not in columns:
+                db.execute("ALTER TABLE papers ADD COLUMN paperlist_metadata TEXT NOT NULL DEFAULT '{}'")
             db.commit()
             self._migrate_legacy(db)
 
@@ -104,6 +106,9 @@ class CorpusStore:
                     paper.get("ccf_version") or "", int(bool(paper.get("ccf_verified"))), time.time(),
                     paper.get("month"), paper.get("date_source") or "", paper.get("content_scope", "full_text"),
                     paper.get("provider") or "", paper.get("external_id") or ""))
+        if paper.get("paperlist_metadata"):
+            db.execute("UPDATE papers SET paperlist_metadata=? WHERE owner=? AND id=?",
+                       (json.dumps(paper["paperlist_metadata"], ensure_ascii=False), owner, paper["id"]))
         self._insert_chunks(db, owner, paper, chunks)
 
     def _insert_chunks(self, db, owner, paper, chunks):
@@ -181,6 +186,9 @@ class CorpusStore:
                                 paper.get("year"), paper.get("month"), paper.get("date_source") or "", paper["chunk_size"],
                                 paper["chunk_overlap"], paper["index_version"], uuid.uuid4().hex, time.time(), owner, paper["id"]))
                     self._insert_chunks(db, owner, paper, chunks)
+                    if paper.get("paperlist_metadata"):
+                        db.execute("UPDATE papers SET paperlist_metadata=? WHERE owner=? AND id=?",
+                                   (json.dumps(paper["paperlist_metadata"], ensure_ascii=False), owner, paper["id"]))
                     created = False
                 else:
                     created = False
@@ -278,7 +286,7 @@ class CorpusStore:
             for ident in pending:
                 self.delete(owner, ident)
         with self._connect() as db:
-            query = ("SELECT id,title,authors,source,doi,ccf_rank,page_count,status,error,chunk_size,chunk_overlap,index_version,model,venue,year,ccf_source,ccf_version,ccf_verified,created_at,updated_at,month,date_source,content_scope,provider,external_id FROM papers "
+            query = ("SELECT id,title,authors,source,doi,ccf_rank,page_count,status,error,chunk_size,chunk_overlap,index_version,model,venue,year,ccf_source,ccf_version,ccf_verified,created_at,updated_at,month,date_source,content_scope,provider,external_id,paperlist_metadata FROM papers "
                      "WHERE owner=? AND status!='deleting'")
             params = [owner]
             if year is not None:
@@ -290,7 +298,7 @@ class CorpusStore:
                  "chunk_overlap": r[10], "index_version": r[11], "embedding_model": r[12], "venue": r[13], "year": r[14],
                  "ccf_source": r[15], "ccf_version": r[16], "ccf_verified": bool(r[17]),
                  "created_at": r[18], "updated_at": r[19], "month": r[20], "date_source": r[21], "content_scope": r[22],
-                 "provider": r[23], "external_id": r[24]} for r in rows]
+                 "provider": r[23], "external_id": r[24], "paperlist_metadata": json.loads(r[25])} for r in rows]
 
     def chunks(self, owner, paper_id=None, include_pending=False):
         with self._connect() as db:

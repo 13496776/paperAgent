@@ -108,12 +108,14 @@ def validate_plan(plan):
 
 
 class ResearchTools:
-    def __init__(self, retriever=None, online_search=None, online_import=None, paperlist_search=None, paperlist_import=None):
+    def __init__(self, retriever=None, online_search=None, online_import=None, paperlist_search=None, paperlist_import=None,
+                 auto_online_search=None):
         self.retriever = retriever
         self.online_search = online_search
         self.online_import = online_import
         self.paperlist_search = paperlist_search
         self.paperlist_import = paperlist_import
+        self.auto_online_search = auto_online_search or online_search
 
     def schemas(self, worker):
         if worker == "retrieval":
@@ -127,7 +129,7 @@ class ResearchTools:
                     "parameters": {"type": "object", "properties": {"year": {"type": "integer", "minimum": 1000, "maximum": 9999}}, "additionalProperties": False}}})
             if self.online_search and self.paperlist_search:
                 tools.append({"type": "function", "function": {"name": "search_online",
-                    "description": "Search online papers. Omit source for automatic Paperlist-first search with arXiv fallback on failure or no matches. Paperlist covers indexed AI conferences. Use source=arxiv when explicitly requested; use source=paperlist only if other sources are forbidden. A Paperlist cursor can only continue Paperlist results.",
+                    "description": "Search online papers. Automatic search tries arXiv first, then Paperlist if arXiv fails or finds no matches. Explicit source searches only that source. A Paperlist cursor continues Paperlist results.",
                     "parameters": {"type": "object", "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 300},
                         "source": {"type": "string", "enum": ["auto", "arxiv", "paperlist"]}, "cursor": {"type": "string"}},
                         "required": ["query"], "additionalProperties": False}}})
@@ -226,28 +228,29 @@ class ResearchTools:
         if cursor is not None and (source == "arxiv" or not isinstance(cursor, str) or not cursor):
             raise ValueError("cursor is only supported for Paperlist")
         reason = None
-        if source != "arxiv":
+        if source != "paperlist" and cursor is None:
             if progress:
-                progress("online_search", "在线搜索：Paperlist")
+                progress("online_search", "在线搜索：arXiv")
             try:
-                result = self.paperlist_search(query, cursor=cursor)
-            except (RuntimeError, httpx.HTTPError, OSError) as exc:
-                if source == "paperlist" or cursor is not None:
+                search = self.online_search if source == "arxiv" else self.auto_online_search
+                papers = search(query)
+            except (RuntimeError, httpx.HTTPError, OSError, ValueError) as exc:
+                if source == "arxiv":
                     raise
-                reason = f"Paperlist 搜索失败：{error_message(exc)}"
+                reason = f"arXiv 搜索失败：{error_message(exc)}"
             else:
-                if result.get("papers") or result.get("next_cursor") or cursor is not None or source == "paperlist":
-                    return {**result, "source": "paperlist"}
-                reason = "Paperlist 未找到匹配论文"
+                if papers or source == "arxiv":
+                    return {"source": "arxiv", "papers": papers, "next_cursor": None}
+                reason = "arXiv 未找到匹配论文"
         if progress:
-            progress("online_search", "在线搜索：arXiv（备用）" if reason else "在线搜索：arXiv")
+            progress("online_search", "在线搜索：Paperlist（备用）" if reason else "在线搜索：Paperlist")
         try:
-            papers = self.online_search(query)
+            result = self.paperlist_search(query, cursor=cursor)
         except (RuntimeError, httpx.HTTPError, OSError) as exc:
             if reason:
-                raise RuntimeError(f"{reason}；arXiv 搜索失败：{error_message(exc)}") from exc
+                raise RuntimeError(f"{reason}；Paperlist 搜索失败：{error_message(exc)}") from exc
             raise
-        result = {"source": "arxiv", "papers": papers, "next_cursor": None}
+        result = {**result, "source": "paperlist"}
         if reason:
             result["fallback_reason"] = reason
         return result
@@ -458,11 +461,11 @@ class Supervisor:
                      "passing year when specified. Do not use retrieve_chunks for metadata-only listing or counting. "
                      "Never estimate counts from retrieved chunks. "
                      + ("When the user's request needs or explicitly permits online search, plan a retrieval task using "
-                        "search_online. It tries Paperlist first and falls back to arXiv if unavailable or empty. "
-                        "If the user explicitly requests arXiv, select arXiv. Respect requests to use only local papers. "
-                        "Do not import papers unless explicitly requested. " if unified_search else "")
-                     + ("Paperlist conference search is available; prefer it for online searches unless arXiv is explicitly requested. "
-                        "Its catalog covers indexed AI conferences, not all papers. " if paperlist else "")
+                        "search_online. It tries arXiv first and falls back to Paperlist if unavailable or empty. "
+                        "Respect an explicit source and requests to use only local papers. "
+                        "If the user explicitly requests saving results, add an ingestion task: use import_arxiv "
+                        "for arXiv IDs and import_paperlist for Paperlist IDs. Never import unless requested. " if unified_search else "")
+                     + ("Paperlist conference search covers indexed AI conferences, not all papers. " if paperlist else "")
                      + ("Online search_arxiv is available. The official arXiv API URL format is "
                         "http://export.arxiv.org/api/{method_name}?{parameters}; use search_arxiv for API requests. "
                         "Only use it when online search is requested or allowed; "
@@ -687,11 +690,11 @@ class Supervisor:
                                  "retrieved passages. If retrieval returns no evidence, explicitly say so. "
                                  "Use only necessary searches; reuse prior evidence, and stop once the question is supported. "
                                  "When the user requests or permits online search and search_online is available, use it. "
-                                 "Leave source unset for automatic fallback; use source=arxiv if explicitly requested, or "
-                                 "source=paperlist only when other sources are forbidden. Report the actual source and fallback_reason, "
+                                 "Leave source unset for arXiv-first automatic fallback; honor an explicitly requested source. "
+                                 "When saving is requested, pass actual arXiv IDs to import_arxiv, or actual Paperlist IDs "
+                                 "to import_paperlist. Report the actual source and fallback_reason, "
                                  "and do not use online tools "
                                  "for local-only requests. "
-                                 "When search_paperlist is available, prefer it for online searches unless arXiv is explicitly requested. "
                                  "Paperlist searches its conference catalog and may not include every paper. "
                                  "For arXiv use search_online with source=arxiv when available, otherwise use search_arxiv. "
                                  "If the budget is exhausted, explain missing evidence rather than inventing it."},

@@ -10,9 +10,19 @@ from fastapi.testclient import TestClient
 
 from corecoder import web
 from corecoder.llm import LLMResponse, ToolCall
-from corecoder.papers.paperlist import search_paperlist
+from corecoder.papers.paperlist import _normalize_paper, search_paperlist
 from corecoder.persistent import SessionStore
 from corecoder.workflow.engine import ResearchTools, Supervisor
+
+
+def test_metadata_survives_normalization_and_author_objects():
+    paper = {"id": "p1", "title": "A paper", "authors": [{"name": "Alice"}, "Bob"],
+             "topics": ["agents"], "citation_count": 42, "acceptance_type": "poster",
+             "new_provider_field": {"value": "preserved"}}
+    result = _normalize_paper(_normalize_paper(paper))
+    assert result["authors"] == ["Alice", "Bob"]
+    assert result["paperlist_metadata"]["citation_count"] == 42
+    assert result["paperlist_metadata"]["new_provider_field"] == {"value": "preserved"}
 
 
 def test_paperlist_mcp_search_and_pagination(monkeypatch):

@@ -124,7 +124,8 @@ def import_paperlist(user, ident, *, record=None):
     paper = {"id": hashlib.sha256(("paperlist:" + ident).encode("utf-8")).hexdigest(),
              "provider": "paperlist", "external_id": ident, "title": record["title"], "authors": record["authors"],
              "source": record["url"], "doi": record["doi"], "venue": venue,
-             "year": year, "month": month, "date_source": date_source, "page_count": None}
+             "year": year, "month": month, "date_source": date_source, "page_count": None,
+             "paperlist_metadata": {**record.get("paperlist_metadata", {}), "conference": conference}}
     abstract = record["abstract"].strip()
     store = corpus_store()
     metadata = store.add_metadata(user, paper)
@@ -315,6 +316,7 @@ def get_tools(user):
     if os.environ.get("PAPER_EVALUATION_LOCAL_ONLY") == "1":
         return ResearchTools(UserRetriever(user))
     return ResearchTools(UserRetriever(user), online_search=search_arxiv,
+                         auto_online_search=lambda query: search_arxiv(query, retry_empty=True),
                          online_import=lambda ident: import_arxiv(user, ident),
                          paperlist_search=search_paperlist,
                          paperlist_import=lambda ident, record=None: import_paperlist(user, ident, record=record))

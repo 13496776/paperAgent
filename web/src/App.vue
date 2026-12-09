@@ -55,9 +55,21 @@ const paperMonth = ref('')
 const ccfSource = ref('')
 const ccfVersion = ref('')
 const ccfVerified = ref(false)
-const papers = ref<{id: string; title: string; authors: string | string[]; doi: string; source: string; year?: number | null; month?: number | null; date_source?: string; content_scope?: string; page_count?: number | null; ccf_rank?: string | null; status?: string; error?: string | null}[]>([])
+const papers = ref<{id: string; title: string; authors: string | string[]; doi: string; source: string; venue?: string; paperlist_metadata?: Record<string, unknown>; year?: number | null; month?: number | null; date_source?: string; content_scope?: string; page_count?: number | null; ccf_rank?: string | null; status?: string; error?: string | null}[]>([])
 const corpusLoaded = ref(false)
 const notice = ref('')
+function paperlistDetails(metadata?: Record<string, unknown>): string {
+  if (!metadata) return ''
+  const values: string[] = []
+  const topics = metadata.topics ?? metadata.keywords ?? metadata.subjects ?? metadata.categories ?? metadata.topic
+  const topicText = Array.isArray(topics) ? topics.filter((v): v is string => typeof v === 'string').join('、') : typeof topics === 'string' ? topics : ''
+  if (topicText) values.push(`主题：${topicText}`)
+  const kind = metadata.acceptance_type ?? metadata.presentation_type ?? metadata.track
+  if (typeof kind === 'string' && kind) values.push(`录用类型：${kind}`)
+  const count = metadata.citation_count ?? metadata.citationCount ?? metadata.citations
+  if (typeof count === 'number' && Number.isFinite(count) && count >= 0) values.push(`引用数：${count}`)
+  return values.join(' · ')
+}
 async function loadSessions() {
   const activeToken = token.value
   try {
@@ -429,7 +441,7 @@ async function act(action: 'plan' | 'resume' | 'load') {
       <details v-if="!batchSelection"><summary>补充论文元数据（可选）</summary><div class="metadata-fields"><label>标题<input v-model="paperTitle"></label><label>作者<input v-model="paperAuthors" placeholder="多位作者用逗号分隔"></label><label>DOI<input v-model="paperDoi"></label><label>期刊或会议<input v-model="paperVenue"></label><label>发表年份<input v-model="paperYear" inputmode="numeric" placeholder="例如 2024"></label><label>发表月份<input v-model="paperMonth" inputmode="numeric" placeholder="1–12，需填写年份"></label><label>CCF 来源<input v-model="ccfSource"></label><label>CCF 版本<input v-model="ccfVersion"></label><label class="checkbox"><input v-model="ccfVerified" type="checkbox"> 已根据来源和版本核验 CCF 等级</label></div></details>
       <ul v-if="uploadResults.length" class="upload-results" aria-live="polite"><li v-for="(item, index) in uploadResults" :key="index" :class="{ 'upload-failed': item.status === 'failed' }"><span>{{ item.name }}</span><span>{{ item.detail }}</span></li></ul>
       <p v-if="notice" class="corpus-notice">{{ notice }}</p><p v-if="corpusLoaded" class="corpus-notice">当前个人语料已导入 {{ papers.length }} 篇论文。</p>
-      <details v-if="papers.length"><summary>已导入 {{ papers.length }} 篇论文</summary><div v-for="paper in papers" :key="paper.id" class="corpus-item"><div><strong>{{ paper.title }}</strong><small>{{ (Array.isArray(paper.authors) ? paper.authors.join('、') : paper.authors) || '作者未知' }} · {{ paper.doi || 'DOI 未知' }}</small><small>{{ paper.year ? (paper.date_source === 'arxiv_published' ? 'arXiv 首次公开 ' : paper.date_source === 'paperlist_conference_year' ? '会议年份 ' : paper.date_source === 'paperlist_published_at' ? 'Paperlist 日期 ' : '发表 ') + paper.year + (paper.month ? '-' + String(paper.month).padStart(2, '0') : '') : '日期未知' }} · {{ paper.source }} · {{ paper.page_count ? paper.page_count + ' 页' : '页数未知' }} · {{ paper.ccf_rank ? 'CCF ' + paper.ccf_rank : 'CCF 未核验' }} · {{ paper.status || '可用' }}</small><small v-if="paper.content_scope === 'abstract'">仅摘要，未导入全文</small><small v-if="paper.content_scope === 'metadata_only'">仅题录，无摘要和全文</small><small v-if="paper.error">{{ paper.error }}</small></div><button class="secondary" :disabled="corpusBusy" @click="deletePaper(paper.id, paper.title)">删除</button></div></details>
+      <details v-if="papers.length"><summary>已导入 {{ papers.length }} 篇论文</summary><div v-for="paper in papers" :key="paper.id" class="corpus-item"><div><strong>{{ paper.title }}</strong><small>{{ (Array.isArray(paper.authors) ? paper.authors.join('、') : paper.authors) || '作者未知' }} · {{ paper.doi || 'DOI 未知' }}</small><small>{{ paper.year ? (paper.date_source === 'arxiv_published' ? 'arXiv 首次公开 ' : paper.date_source === 'paperlist_conference_year' ? '会议年份 ' : paper.date_source === 'paperlist_published_at' ? 'Paperlist 日期 ' : '发表 ') + paper.year + (paper.month ? '-' + String(paper.month).padStart(2, '0') : '') : '日期未知' }} · {{ paper.source }} · {{ paper.page_count ? paper.page_count + ' 页' : '页数未知' }} · {{ paper.ccf_rank ? 'CCF ' + paper.ccf_rank : 'CCF 未核验' }} · {{ paper.status || '可用' }}</small><small v-if="paper.venue">会议：{{ paper.venue }}</small><small v-if="paperlistDetails(paper.paperlist_metadata)">{{ paperlistDetails(paper.paperlist_metadata) }}</small><small v-if="paper.content_scope === 'abstract'">仅摘要，未导入全文</small><small v-if="paper.content_scope === 'metadata_only'">仅题录，无摘要和全文</small><small v-if="paper.error">{{ paper.error }}</small></div><button class="secondary" :disabled="corpusBusy" @click="deletePaper(paper.id, paper.title)">删除</button></div></details>
     </div>
     <div v-if="messages.length" class="card"><h2>最近对话</h2><p class="muted">较早的上下文以摘要形式保留。</p><div v-for="(message, index) in messages" :key="index" class="conversation-message"><strong>{{ message.role === 'user' ? '我' : '研究助手' }}</strong><p>{{ message.content }}</p></div></div>
     <div class="card"><div class="card-head"><div><h2>开始研究</h2><p>描述你的研究问题，先生成可审阅的任务计划。</p></div><select v-model="provider"><option value="deepseek">DeepSeek</option><option value="openai">OpenAI</option></select></div><textarea v-model="question" placeholder="例如：比较混合检索与重排序的作用，并整理证据来源。"></textarea><div class="prompt-footer"><span>计划生成后需要确认才会执行</span><button :disabled="busy || !token || !question.trim()" @click="act('plan')">{{ busy ? '处理中…' : '生成计划 →' }}</button></div></div>

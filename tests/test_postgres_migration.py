@@ -39,6 +39,45 @@ class Encoder:
         return [[1.0, 0.0] for _ in texts]
 
 
+def test_paperlist_fallback_preserves_metadata_and_vectors_in_postgres(dsn, monkeypatch):
+    from corecoder import web
+
+    monkeypatch.setenv("PAPER_DATABASE_URL", dsn)
+    monkeypatch.setattr(web, "get_models", lambda: (Encoder(), None))
+    record = {"id": "cvpr-123", "title": "A paper", "authors": ["Alice"],
+              "abstract": "Abstract about agents.", "conference": {"name": "CVPR", "year": 2025},
+              "topics": ["agents"], "citation_count": 12, "acceptance_type": "poster", "custom_field": "extra"}
+    result = web.import_paperlist("alice", record["id"], record=record)
+    store = PostgresCorpusStore(dsn)
+    paper = store.papers("alice")[0]
+    assert result["status"] == "ready" and paper["content_scope"] == "abstract"
+    assert paper["venue"] == "CVPR" and paper["authors"] == ["Alice"]
+    assert paper["paperlist_metadata"]["topics"] == ["agents"]
+    assert paper["paperlist_metadata"]["citation_count"] == 12
+    assert paper["paperlist_metadata"]["acceptance_type"] == "poster"
+    assert paper["paperlist_metadata"]["custom_field"] == "extra"
+    assert store.chunks("alice")[0]["text"] == record["abstract"]
+    assert store.vector_search("alice", [1, 0], 5)
+    assert store.papers("bob") == []
+
+
+def test_arxiv_pdf_text_and_vectors_are_saved_in_postgres(dsn, monkeypatch):
+    from corecoder import web
+    from corecoder.papers.ingestion import extract_pdf
+    from tests.test_ingestion import make_pdf
+
+    monkeypatch.setenv("PAPER_DATABASE_URL", dsn)
+    monkeypatch.setattr(web, "get_models", lambda: (Encoder(), None))
+    monkeypatch.setattr("corecoder.papers.ingestion.get_arxiv_paper",
+                        lambda ident: extract_pdf(make_pdf(), ident + ".pdf"))
+    result = web.import_arxiv("alice", "2401.12345")
+    store = PostgresCorpusStore(dsn)
+    assert result["status"] == "ready" and result["content_scope"] == "full_text"
+    assert "retrieval" in store.chunks("alice", result["id"])[0]["text"]
+    assert store.vector_search("alice", [1, 0], 5)
+    assert store.papers("bob") == []
+
+
 def test_migration_and_new_store(tmp_path, dsn, monkeypatch):
     monkeypatch.setenv("PAPER_WORKFLOW_RESULTS_PATH", str(tmp_path / "exports"))
     path = tmp_path / "source.sqlite"
