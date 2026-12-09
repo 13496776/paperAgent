@@ -30,6 +30,25 @@ _retrieval_locks = weakref.WeakValueDictionary()
 _retrieval_locks_guard = threading.Lock()
 
 
+def import_requested(question):
+    """Recognize explicit save requests conservatively; a search alone grants no write access."""
+    operation = (r"(?:入库|导入|存入|存进|存到|放入|放进|收录|收藏|写入|"
+                 r"(?:放到|加到|加进|写到|添加至|加入到|收入|纳入).{0,15}(?:文献库|论文库|知识库|数据库|库里|库中)|"
+                 r"(?:保存|存储|添加|加入).{0,20}(?:论文|文献|文献库|论文库|知识库|数据库|库中|库里)|"
+                 r"(?:保存|存储|添加|加入).{0,30}(?:\d{4}\.\d{4,5}(?:v\d+)?|arxiv\.org/(?:abs|pdf)/)|"
+                 r"(?:论文|文献|搜索结果|检索结果).{0,20}(?:保存|存储|添加|加入|存一下|存下来)|"
+                 r"(?:刚才|上面|前面|这些).{0,12}(?:保存下来|保存起来)|"
+                 r"\b(?:import|save|add)\b.{0,35}\b(?:paper|papers|corpus|library|database)\b|"
+                 r"\bimport\b\s+(?:arxiv\s+)?\d{4}\.\d{4,5}(?:v\d+)?\b)")
+    negative = r"(?:不(?:要|用|必|需要|可|能|允许)?|禁止|别|无需|无须|暂不|请勿|不得|do\s+not|don't|never)\s*.{0,12}$"
+    informational = r"(?:如何|怎么|怎样|how\s+(?:do|can|to)).{0,25}$"
+    for clause in re.split(r"[，,。；;！？!?\n]", question.casefold()):
+        for match in re.finditer(operation, clause):
+            if not re.search(negative, clause[:match.start()]) and not re.search(informational, clause[:match.start()]):
+                return True
+    return False
+
+
 def error_message(exc):
     if isinstance(exc, httpx.ConnectTimeout):
         return "网络连接超时（ConnectTimeout）"
@@ -62,6 +81,23 @@ def _find_paperlist_result(workflow, ident):
                     if isinstance(paper, dict) and paper.get("id") == ident:
                         return paper
     return None
+
+
+def _find_arxiv_result(workflow, ident):
+    for task in workflow.get("tasks", []):
+        for call in task.get("calls", []):
+            if call.get("status") != "completed":
+                continue
+            result = call.get("result")
+            if call.get("name") == "search_arxiv" and isinstance(result, list):
+                papers = result
+            elif call.get("name") == "search_online" and isinstance(result, dict) and result.get("source") == "arxiv":
+                papers = result.get("papers", [])
+            else:
+                continue
+            if isinstance(papers, list) and any(isinstance(p, dict) and p.get("id") == ident for p in papers):
+                return True
+    return False
 
 
 def _has_online_search(workflow):
@@ -146,6 +182,8 @@ class ResearchTools:
                     "description": "List verified Paperlist results from the most recent completed search in this session. Use when the user asks to save papers found in an earlier turn. Paginate with next_offset.",
                     "parameters": {"type": "object", "properties": {"offset": {"type": "integer", "minimum": 0},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 50}}, "additionalProperties": False}}})
+            if self.online_import or self.paperlist_import:
+                tools.append(self._previous_results_schema())
             return tools
         if worker == "ingestion":
             tools = []
@@ -156,6 +194,8 @@ class ResearchTools:
                 tools.append({"type": "function", "function": {"name": "import_paperlist", "description": "Save a Paperlist search result to the user's corpus by its exact Paperlist ID. Only metadata and any available abstract are saved; this does not import the full PDF. Use only when the user requests import.",
                     "parameters": {"type": "object", "properties": {"id": {"type": "string", "minLength": 1, "maxLength": 200}},
                                    "required": ["id"], "additionalProperties": False}}})
+            if self.online_import or self.paperlist_import:
+                tools.append(self._previous_results_schema())
             return tools
         if worker == "evaluation":
             return [{"type": "function", "function": {"name": "evaluate_metrics", "description": "Calculate labeled evaluation metrics",
@@ -168,27 +208,38 @@ class ResearchTools:
                                "required": ["rows"]}}}]
         return []
 
-    def execute(self, worker, name, args, progress=None, *, verified_paper=None):
+    @staticmethod
+    def _previous_results_schema():
+        return {"type": "function", "function": {"name": "list_previous_online_results",
+                "description": "List arXiv or Paperlist results from this user's latest prior search in this session; use exact IDs when the user asks to save previous results.",
+                "parameters": {"type": "object", "properties": {"offset": {"type": "integer", "minimum": 0},
+                               "limit": {"type": "integer", "minimum": 1, "maximum": 50}}, "additionalProperties": False}}}
+
+    def execute(self, worker, name, args, progress=None, *, verified_paper=None, allow_import=False):
         schemas = self.schemas(worker)
         # The underlying executor also supports explicit legacy search calls when
         # both providers are available, even though the model sees search_online.
         if worker == 'retrieval':
             schemas += ResearchTools(online_search=self.online_search).schemas(worker)
             schemas += ResearchTools(paperlist_search=self.paperlist_search).schemas(worker)
+            if allow_import:
+                schemas += [s for s in self.schemas('ingestion') if s['function']['name'].startswith('import_')]
         schema = next((s['function']['parameters'] for s in schemas if s['function']['name'] == name), None)
         if schema is None:
             raise ValueError(f'tool {name} is not allowed for {worker}')
         check(schema, args, f'tool {name} arguments')
-        result = self._execute(worker, name, args, progress, verified_paper=verified_paper)
+        result = self._execute(worker, name, args, progress, verified_paper=verified_paper, allow_import=allow_import)
         return tool_result(name, result)
 
-    def _execute(self, worker, name, args, progress=None, *, verified_paper=None):
+    def _execute(self, worker, name, args, progress=None, *, verified_paper=None, allow_import=False):
         allowed = {schema["function"]["name"] for schema in self.schemas(worker)}
         if worker == "retrieval":
             if self.online_search:
                 allowed.add("search_arxiv")
             if self.paperlist_search:
                 allowed.add("search_paperlist")
+            if allow_import:
+                allowed.update(s["function"]["name"] for s in self.schemas("ingestion") if s["function"]["name"].startswith("import_"))
         if name not in allowed:
             raise ValueError(f"tool {name} is not allowed for {worker}")
         if name == "retrieve_chunks":
@@ -202,7 +253,7 @@ class ResearchTools:
             return self.retriever.list_papers(year=args["year"])
         if name == "search_online":
             return self._search_online(args, progress)
-        if name == "list_paperlist_search_results":
+        if name in ("list_paperlist_search_results", "list_previous_online_results"):
             raise RuntimeError("此工具需要工作流会话上下文")
         if name == "search_arxiv":
             options = {key: args[key] for key in ("start", "max_results") if key in args}
@@ -347,6 +398,28 @@ class Supervisor:
             return None
         raise ValueError("Paperlist ID 未出现在本会话的搜索结果或用户请求中，不能导入")
 
+    def _validate_arxiv_import(self, user, session, workflow, ident):
+        from corecoder.papers.ingestion import _ARXIV_ID
+
+        if not isinstance(ident, str) or not _ARXIV_ID.fullmatch(ident):
+            raise ValueError("invalid arXiv ID")
+        boundary = r"[A-Za-z0-9_./-]"
+        question = workflow.get("question", "")
+        named = re.search(r"(?<!" + boundary + ")" + re.escape(ident) + r"(?!" + boundary + ")", question)
+        linked = re.search(r"https?://(?:www\.)?arxiv\.org/(?:abs|pdf)/" + re.escape(ident)
+                           + r"(?:\.pdf)?(?![A-Za-z0-9_.-])", question, re.IGNORECASE)
+        if named or linked:
+            return
+        if _find_arxiv_result(workflow, ident):
+            return
+        if not _has_online_search(workflow):
+            for previous in self.store.archived_workflows(user, session):
+                if _has_online_search(previous):
+                    if _find_arxiv_result(previous, ident):
+                        return
+                    break
+        raise ValueError("arXiv ID 未出现在本会话的搜索结果或用户请求中，不能导入")
+
     def _previous_paperlist_results(self, user, session, args):
         offset, limit = args.get("offset", 0), args.get("limit", 25)
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 50:
@@ -376,6 +449,38 @@ class Supervisor:
                         if isinstance(paper, dict) and isinstance(paper.get("id"), str) and paper["id"] not in seen:
                             seen.add(paper["id"])
                             papers.append({"id": paper["id"], "title": paper.get("title", "")})
+            if found_search:
+                next_offset = offset + limit if offset + limit < len(papers) else None
+                return {"papers": papers[offset:offset + limit], "total": len(papers), "next_offset": next_offset}
+        return {"papers": [], "total": 0, "next_offset": None}
+
+    def _previous_online_results(self, user, session, args):
+        offset, limit = args.get("offset", 0), args.get("limit", 25)
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("offset must be nonnegative and limit must be between 1 and 50")
+        for workflow in self.store.archived_workflows(user, session):
+            papers, seen, found_search = [], set(), False
+            for task in workflow.get("tasks", []):
+                for call in task.get("calls", []):
+                    name = call.get("name")
+                    if name not in ("search_online", "search_paperlist", "search_arxiv"):
+                        continue
+                    found_search = True
+                    if call.get("status") != "completed":
+                        continue
+                    result = call.get("result")
+                    source = (result.get("source") if isinstance(result, dict) else None) or (
+                        "paperlist" if name == "search_paperlist" else "arxiv" if name == "search_arxiv" else None)
+                    items = result.get("papers", []) if isinstance(result, dict) else result
+                    if source not in ("arxiv", "paperlist") or not isinstance(items, list):
+                        continue
+                    for paper in items:
+                        if not isinstance(paper, dict) or not isinstance(paper.get("id"), str):
+                            continue
+                        key = (source, paper["id"])
+                        if key not in seen:
+                            seen.add(key)
+                            papers.append({"id": paper["id"], "title": paper.get("title", ""), "source": source})
             if found_search:
                 next_offset = offset + limit if offset + limit < len(papers) else None
                 return {"papers": papers[offset:offset + limit], "total": len(papers), "next_offset": next_offset}
@@ -451,7 +556,7 @@ class Supervisor:
                      "use a delivery task for the answer and preserve evidence for each requested paper. "
                      "Do not add ingestion or evaluation tasks unless the user asks for them. "
                      "When the user asks to save Paperlist results, plan an ingestion task using their exact Paperlist IDs. "
-                     "For results from an earlier turn, first use list_paperlist_search_results and paginate if needed. "
+                     "For results from an earlier turn, first use list_previous_online_results and paginate if needed. "
                      "Paperlist import saves metadata and any abstract, not the full PDF. "
                      "Plan evidence retrieval before answering research questions. "
                      "The retrieval worker can use list_corpus_papers to count or list the local corpus, "
@@ -662,7 +767,7 @@ class Supervisor:
                         evidence = [{"tool": call["name"], "result": call["result"]}
                                     for call in dependency.get("calls", [])
                                     if call.get("status") == "completed" and call.get("name") in
-                                    ("retrieve_chunks", "list_corpus_papers", "search_arxiv", "search_paperlist", "search_online", "list_paperlist_search_results")]
+                                    ("retrieve_chunks", "list_corpus_papers", "search_arxiv", "search_paperlist", "search_online", "list_paperlist_search_results", "list_previous_online_results")]
                         for call in dependency.get("calls", []):
                             if call.get("name") not in ("import_arxiv", "import_paperlist"):
                                 continue
@@ -682,7 +787,7 @@ class Supervisor:
                                  "always disclose incomplete coverage. When targeting one paper, use its verified "
                                  "paper_id from local metadata; do not guess IDs. "
                                  "content_scope=abstract denotes abstract-only evidence. "
-                                 "Use list_paperlist_search_results to recover IDs from this session's previous search when needed. "
+                                 "Use list_previous_online_results to recover arXiv and Paperlist IDs from this session's previous search when needed. "
                                  "For counting or listing local papers, including filtering by year, call list_corpus_papers "
                                  "with the year when specified; do not call retrieve_chunks for metadata-only queries. "
                                  "Report unknown_year_count when present and distinguish arXiv first-publication dates "
@@ -691,8 +796,11 @@ class Supervisor:
                                  "Use only necessary searches; reuse prior evidence, and stop once the question is supported. "
                                  "When the user requests or permits online search and search_online is available, use it. "
                                  "Leave source unset for arXiv-first automatic fallback; honor an explicitly requested source. "
-                                 "When saving is requested, pass actual arXiv IDs to import_arxiv, or actual Paperlist IDs "
-                                 "to import_paperlist. Report the actual source and fallback_reason, "
+                                 "When the current user explicitly requests saving, use the available import tools "
+                                 "after search, including within this worker; pass actual arXiv IDs to import_arxiv "
+                                 "or actual Paperlist IDs to import_paperlist. Do not claim a missing capability if "
+                                 "the tool is available. Only report success from actual import receipts. "
+                                 "Report the actual source and fallback_reason, "
                                  "and do not use online tools "
                                  "for local-only requests. "
                                  "Paperlist searches its conference catalog and may not include every paper. "
@@ -723,7 +831,13 @@ class Supervisor:
                             workflow["budget_exhausted"] = True
                             messages.append({"role": "system", "content": "The tool budget is exhausted. No more tools are available for this task. Summarize the evidence obtained and explicitly state any limitations or missing evidence."})
                             save()
+                        write_authorized = import_requested(workflow.get("question", ""))
                         available = [] if task.get('budget_exhausted') else self.tools.schemas(task['worker'])
+                        if not task.get('budget_exhausted') and task['worker'] == 'retrieval' and write_authorized:
+                            available = [*available, *[s for s in self.tools.schemas('ingestion')
+                                                      if s['function']['name'] in ('import_arxiv', 'import_paperlist')]]
+                        if not write_authorized:
+                            available = [s for s in available if s['function']['name'] not in ('import_arxiv', 'import_paperlist')]
                         for attempt in range(2):
                             response = self.llm.chat(messages=messages, tools=available)
                             try:
@@ -760,19 +874,27 @@ class Supervisor:
                             self._start_activity(task, "tool", f"调用工具 {call.name}", save)
                             try:
                                 verified_paper = None
+                                if call.name in ('import_arxiv', 'import_paperlist') and not write_authorized:
+                                    raise ValueError('当前用户请求未明确授权导入论文')
                                 if call.name == "import_paperlist":
                                     verified_paper = self._validate_paperlist_import(user, session, workflow, call.arguments.get("id"))
-                                if call.name == "list_paperlist_search_results":
+                                if call.name == "import_arxiv":
+                                    self._validate_arxiv_import(user, session, workflow, call.arguments.get("id"))
+                                if call.name in ("list_paperlist_search_results", "list_previous_online_results"):
                                     available_schemas = {schema['function']['name']: schema['function']['parameters'] for schema in self.tools.schemas(task['worker'])}
                                     if call.name not in available_schemas:
                                         raise ValueError("tool is not allowed for this worker")
                                     check(available_schemas[call.name], call.arguments, 'tool arguments')
-                                    result = self._previous_paperlist_results(user, session, call.arguments)
+                                    result = (self._previous_paperlist_results(user, session, call.arguments)
+                                              if call.name == "list_paperlist_search_results" else
+                                              self._previous_online_results(user, session, call.arguments))
                                     tool_result(call.name, result)
                                 else:
                                     kwargs = {"progress": lambda stage, detail, current=task: self._start_activity(current, stage, detail, save)}
                                     if call.name == "import_paperlist":
                                         kwargs["verified_paper"] = verified_paper
+                                    if task['worker'] == 'retrieval' and call.name in ('import_arxiv', 'import_paperlist'):
+                                        kwargs["allow_import"] = write_authorized
                                     for attempt in range(2):
                                         try:
                                             result = self.tools.execute(task["worker"], call.name, call.arguments, **kwargs)
@@ -815,6 +937,17 @@ class Supervisor:
                                     coverage_warnings.append(warning)
                 if coverage_warnings:
                     final += '\n\n检索过程的范围提示：' + '；'.join(coverage_warnings)
+                if import_requested(workflow.get("question", "")):
+                    imports = [call for task in workflow["tasks"] for call in task.get("calls", [])
+                               if call.get("name") in ("import_arxiv", "import_paperlist")]
+                    if imports:
+                        created = sum(c.get("status") == "completed" and c.get("result", {}).get("created") is True for c in imports)
+                        existing = sum(c.get("status") == "completed" and c.get("result", {}).get("created") is False for c in imports)
+                        failed = sum(c.get("status") == "failed" for c in imports)
+                        unknown = len(imports) - created - existing - failed
+                        final += f"\n\n入库工具记录：新增 {created} 条，已存在 {existing} 条，失败 {failed} 条，结果未确认 {unknown} 条。"
+                    else:
+                        final += "\n\n本轮未调用入库工具，没有执行论文入库；请检查计划或明确指定要保存的论文。"
                 if workflow.get("budget_exhausted") and "工具预算已用尽" not in final:
                     final = "[工具预算已用尽，结果可能不完整] " + final
                 workflow.update(status="completed", result=final)

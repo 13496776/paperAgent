@@ -78,6 +78,51 @@ def test_arxiv_pdf_text_and_vectors_are_saved_in_postgres(dsn, monkeypatch):
     assert store.papers("bob") == []
 
 
+@pytest.mark.parametrize("source", ["arxiv", "paperlist"])
+def test_retrieval_only_plan_imports_into_postgres(dsn, tmp_path, monkeypatch, source):
+    import json
+
+    from corecoder import web
+    from corecoder.llm import LLMResponse, ToolCall
+    from corecoder.workflow.engine import ResearchTools, Supervisor
+
+    monkeypatch.setenv("PAPER_DATABASE_URL", dsn)
+    monkeypatch.setenv("PAPER_WORKFLOW_RESULTS_PATH", str(tmp_path / "exports"))
+    monkeypatch.setattr(web, "get_models", lambda: (Encoder(), None))
+    monkeypatch.setattr("corecoder.papers.ingestion.get_arxiv_paper", lambda ident: {
+        "id": "pdf-123", "title": "Paper", "authors": ["Alice"], "text": "PDF text about retrieval"})
+    paper = {"id": "cvpr-123", "title": "Conference paper", "authors": ["Bob"],
+             "abstract": "Abstract about retrieval", "topics": ["agents"]}
+    tools = ResearchTools(online_search=lambda query: [{"id": "2401.12345", "title": "Paper"}] if source == "arxiv" else [],
+                          paperlist_search=lambda query, cursor=None: {"papers": [paper]},
+                          online_import=lambda ident: web.import_arxiv("alice", ident),
+                          paperlist_import=lambda ident, record=None: web.import_paperlist("alice", ident, record=record))
+
+    class Model:
+        step = 0
+        def chat(self, messages, **kwargs):
+            self.step += 1
+            if self.step == 1:
+                return LLMResponse(content=json.dumps({"tasks": [
+                    {"id": "r", "worker": "retrieval", "goal": "search and import", "depends_on": []}]}))
+            if self.step == 2:
+                return LLMResponse(tool_calls=[ToolCall("search", "search_online", {"query": "agents"})])
+            if self.step == 3:
+                found = json.loads(messages[-1]["content"])
+                name = "import_arxiv" if found["source"] == "arxiv" else "import_paperlist"
+                return LLMResponse(tool_calls=[ToolCall("import", name, {"id": found["papers"][0]["id"]})])
+            return LLMResponse(content="done")
+
+    supervisor = Supervisor(Model(), PostgresSessionStore(fakeredis.FakeRedis(), dsn), tools)
+    supervisor.start("alice", "s", "在线检索论文并存入文献库")
+    result = supervisor.resume("alice", "s")
+    store = PostgresCorpusStore(dsn)
+    assert result["status"] == "completed" and "新增 1 条" in result["result"]
+    assert len(store.papers("alice")) == 1 and store.papers("bob") == []
+    assert store.papers("alice")[0]["content_scope"] == ("full_text" if source == "arxiv" else "abstract")
+    assert store.vector_search("alice", [1, 0], 5)
+
+
 def test_migration_and_new_store(tmp_path, dsn, monkeypatch):
     monkeypatch.setenv("PAPER_WORKFLOW_RESULTS_PATH", str(tmp_path / "exports"))
     path = tmp_path / "source.sqlite"

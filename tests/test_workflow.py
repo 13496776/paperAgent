@@ -549,7 +549,7 @@ def test_invalid_import_result_never_replays_write(tmp_path):
     plan = {'tasks': [{'id': 'i', 'worker': 'ingestion', 'goal': 'import', 'depends_on': []}]}
     responses = [LLMResponse(content=json.dumps(plan)), LLMResponse(tool_calls=[ToolCall('c', 'import_arxiv', {'id': '2401.00001'})]), LLMResponse(content='failed')]
     supervisor = Supervisor(Scripted(responses), SessionStore(fakeredis.FakeRedis(), tmp_path / 'db.sqlite'), ResearchTools(online_import=do_import))
-    supervisor.start('u', 's', 'import')
+    supervisor.start('u', 's', 'import 2401.00001')
     event = supervisor.resume('u', 's')['tasks'][0]['calls'][0]
     assert writes == ['2401.00001']
     assert event['status'] == 'failed' and '可能已经发生' in event['error']
