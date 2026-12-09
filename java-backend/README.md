@@ -16,7 +16,9 @@ SQLite 与 Chroma 的历史数据需要显式迁移。配置 PAPER_DATABASE_URL 
 
 ## 启动
 
-准备 Docker、Compose 和模型凭据，使用安全渠道设置变量，不要把真实密码提交到仓库。签名密钥至少 32 字节，两个服务必须一致。
+准备 Docker、Compose 和模型凭据，使用安全渠道设置变量，不要把真实密码提交到仓库。推荐在项目根目录填写 `paperagent.config.json` 后设置 `DATABASE_PASSWORD` 并执行 `python run_paperagent.py`；后台运行可加 `--detach`。启动器会将 Paperlist、模型服务及检索参数传给 Agent，并只读挂载本地模型目录。环境变量优先于 JSON。具体说明见 [运行指南](../WORKBENCH.md)。
+
+下列直接 Compose 方式适用于自行配置容器环境的场景：它不会自动读取 `paperagent.config.json` 或挂载本地模型目录。签名密钥至少 32 字节，两个服务必须一致。
 
 ```sh
 export DATABASE_PASSWORD='替换为数据库密码'
@@ -33,8 +35,8 @@ Spring 监听宿主机 127.0.0.1:8080。PostgreSQL 的 15432 端口仅绑定本�
 注册、登录及退出：
 
 ```sh
-curl -X POST http://127.0.0.1:8080/api/auth/register -H 'Content-Type: application/json' -d '{"username":"researcher","password":"choose-a-long-password"}'
-curl -X POST http://127.0.0.1:8080/api/auth/login -H 'Content-Type: application/json' -d '{"username":"researcher","password":"choose-a-long-password"}'
+curl -X POST http://127.0.0.1:8080/api/auth/register -H 'Content-Type: application/json' -d '{"username":"researcher","password":"choose-a-long-password1"}'
+curl -X POST http://127.0.0.1:8080/api/auth/login -H 'Content-Type: application/json' -d '{"username":"researcher","password":"choose-a-long-password1"}'
 ```
 
 访问 http://127.0.0.1:3000/ 进入登录与注册页面，注册密码至少 8 位并包含字母和数字。登录后左侧显示本人历史会话。管理员可以分页查看用户、启用或停用账户、查看账号状态操作记录以及修改自己的密码。退出调用 POST /api/auth/logout。后端接口仍接受 Authorization: Bearer <token>。

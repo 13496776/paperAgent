@@ -1,0 +1,16 @@
+.git
+.venv
+venv
+web/node_modules
+web/dist
+__pycache__
+*.pyc
+paperagent.config.json
+.paperagent-jwt-*
+.env
+.env.*
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+evaluation_results
+workflow_results

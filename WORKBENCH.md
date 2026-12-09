@@ -10,7 +10,7 @@
 
 上传时可以选择多个 PDF，页面会逐个上传并显示导入、重复和失败状态；失败的文件可以再次尝试。批量上传从每个 PDF 读取元数据，手工补充的元数据只用于单篇上传。
 
-在 java-backend 目录配置 DATABASE_PASSWORD 和 CORECODER_JWT_KEY 后运行 docker compose up --build，访问 http://127.0.0.1:3000/ 登录或注册。侧栏列出该用户的会话，可新建、加载并继续已有会话。首次管理员账号为 admin，初始密码 admin0424，请在管理页面修改。
+推荐在项目根目录配置 DATABASE_PASSWORD 后运行 `python run_paperagent.py`，脚本会读取 `paperagent.config.json` 并启动 Docker Compose。直接执行 `docker compose up` 不会自动读取该 JSON，也不会自动挂载宿主机模型；若采用直接 Compose，请自行提供容器环境变量和挂载。访问 http://127.0.0.1:3000/ 登录或注册。侧栏列出该用户的会话，可新建、加载并继续已有会话。首次管理员账号为 admin，初始密码 admin0424，请在管理页面修改。
 
 Supervisor 根据问题生成依赖有序的任务，五类 worker 分别对应数据接入、推理分析、文献检索、生成交付和测评运维。文献检索 worker 支持本地论文清单与计数、语义检索及在线检索，数据接入 worker 支持从 arXiv 导入 PDF，测评 worker 支持标注指标计算。其他角色由模型进行文本分析，尚未接入图表视觉识别、代码执行、文件导出或运维部署工具。任务状态和工具调用结果保存在 PostgreSQL 会话检查点，Redis 保留 24 小时活动缓存和会话锁；会话较长时将旧对话摘要保存到 PostgreSQL。研究结果、子任务输出和执行追踪按用户及会话归档到 PostgreSQL。Redis 缓存过期后，新的会话检查点仍可从 PostgreSQL 恢复；旧版仅保存在 Redis 且已经过期的未归档会话无法恢复。计划生成后等待用户确认；确认后页面显示提交中，并从后端同步工作流及子任务状态，连接失败时显示同步错误。会话 ID 在当前浏览器标签页中保留，刷新后可继续加载。执行过程中可请求暂停或取消，系统在当前模型或工具调用完成后处理请求。已保存的工具回执会在恢复时使用，结果不明的工具调用不会自动重复执行。
 
@@ -33,6 +33,17 @@ python run_paperagent.py --setup
 执行 `python run_paperagent.py`。首次运行会创建 `paperagent.config.json` 并提示编辑该文件。填写 `deepseek_api_key` 或 `openai_api_key`，以及 `embedding_model`、`reranker_model` 的本地路径或 Hugging Face 名称。JSON 中 Windows 路径使用正斜杠（例如 `D:/models/bge-m3`）或双反斜杠。配置文件包含密钥，已加入 `.gitignore`，请勿上传或分享。
 
 设置 DATABASE_PASSWORD 后执行 python run_paperagent.py。脚本读取模型配置并启动 Docker Compose 服务，在浏览器打开登录页面。默认管理员账号为 admin，初始密码 admin0424，可通过 BOOTSTRAP_ADMIN_USER 和 BOOTSTRAP_ADMIN_PASSWORD 在首次创建前覆盖；已有账号不会被重置。Ctrl+C 停止本次启动的服务。
+
+启动器会把 JSON 中的 `paperlist_api_key`、模型服务密钥及地址、模型名、分块和检索等参数传给 Agent 容器，不需要重复设置对应的终端变量。若环境变量已设置，其值优先于 JSON；包括空字符串在内的已有值也会覆盖 JSON。`embedding_model` 和 `reranker_model` 可以是 Hugging Face 模型名，也可以是启动机器上的本地模型目录：脚本会把存在的本地目录以只读方式挂载到容器；相对目录相对于项目根目录解析。显式本地路径不存在时启动会报错。容器以非 root 用户运行，本地模型目录及文件需允许容器用户读取，Docker Desktop 需允许共享对应磁盘；路径中的外部符号链接需要在容器内仍可访问。
+
+Windows PowerShell 后台启动示例（先在配置文件填写模型服务密钥及 `paperlist_api_key`）：
+
+```powershell
+$env:DATABASE_PASSWORD = "你的数据库密码"
+python run_paperagent.py --detach
+```
+
+Linux/macOS 使用 `export DATABASE_PASSWORD='你的数据库密码'` 后执行相同的 Python 命令。后台启动后可用 `docker ps` 查看容器名，再用 `docker logs -f 容器名` 查看日志。设置相同的 `DATABASE_PASSWORD` 后运行 `python run_paperagent.py --stop` 停止服务，此操作保留数据卷。修改 JSON 或环境变量后，先停止已有服务，再重新执行启动器以重建配置；不要只执行 `docker compose restart`。Compose 容器内部的 PostgreSQL 与 Redis 地址由 Compose 管理；JSON 中的 `database_url`、`redis_url` 及旧 SQLite/Chroma 路径不用于覆盖此部署的地址。保护 JSON 和运行环境，密钥会作为容器环境变量传入，不要将 Compose 展开的配置或容器环境打印到公共日志。
 
 登录令牌有效期为一小时。脚本默认将签名密钥保存在 .paperagent-jwt-key；也可通过 CORECODER_JWT_KEY 配置。保管并备份密钥，更换密钥后需要重新登录。
 

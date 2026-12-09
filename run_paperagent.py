@@ -1,5 +1,6 @@
 """Start a local PaperAgent test environment on Windows, macOS or Linux."""
 import argparse
+import json
 import math
 import os
 import secrets
@@ -12,12 +13,49 @@ import time
 import urllib.error
 import urllib.request
 import webbrowser
-from pathlib import Path
+from contextlib import contextmanager
+from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parent
 CONFIG = ROOT / "paperagent.config.json"
 EXAMPLE = ROOT / "paperagent.config.example.json"
 JWT_KEY_FILE = ROOT / ".paperagent-jwt-key"
+
+
+@contextmanager
+def compose_config_override(root=ROOT):
+    """Forward launcher config without writing credential values to the override."""
+    from corecoder.runtime_config import FIELDS
+
+    # Compose owns database/Redis addresses; legacy SQLite/Chroma settings do not
+    # apply to this PostgreSQL deployment.
+    ignored = {"database_url", "redis_url", "sqlite_path", "chroma_path"}
+    environment = {value: None for key, value in FIELDS.items() if key not in ignored}
+    volumes = []
+    for variable, target in (("PAPER_EMBED_MODEL", "/paperagent-models/embedding"),
+                             ("PAPER_RERANK_MODEL", "/paperagent-models/reranker")):
+        value = os.environ.get(variable, "").strip()
+        if not value:
+            continue
+        path = Path(value).expanduser()
+        candidate = path if path.is_absolute() else root / path
+        explicitly_local = (path.is_absolute() or PureWindowsPath(value).is_absolute()
+                            or value.startswith(("./", "../", ".\\", "..\\", "~")))
+        if candidate.exists() or explicitly_local:
+            if not candidate.is_dir():
+                raise ValueError(f"{variable} local model directory does not exist or is not a directory: {value}")
+            volumes.append({"type": "bind", "source": str(candidate.resolve()).replace("$", "$$"),
+                            "target": target, "read_only": True,
+                            "bind": {"create_host_path": False}})
+            environment[variable] = target
+    override = {"services": {"agent": {"environment": environment, "volumes": volumes}}}
+    fd, temporary = tempfile.mkstemp(prefix="paperagent-compose-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            json.dump(override, output, ensure_ascii=False)
+        yield temporary
+    finally:
+        os.unlink(temporary)
 
 
 def local_jwt_key(path=JWT_KEY_FILE):
@@ -105,10 +143,25 @@ def stop_process(process):
 
 def main():
     parser = argparse.ArgumentParser(description="Start the PaperAgent local test environment")
-    parser.add_argument("--setup", action="store_true", help="install Python and frontend dependencies, then exit")
-    parser.add_argument("--check", action="store_true", help="run Python tests and frontend build, then exit")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--setup", action="store_true", help="install Python and frontend dependencies, then exit")
+    actions.add_argument("--check", action="store_true", help="run Python tests and frontend build, then exit")
+    actions.add_argument("--detach", action="store_true", help="start Compose in the background")
+    actions.add_argument("--stop", action="store_true", help="stop Compose without deleting data volumes")
     args = parser.parse_args()
     os.chdir(ROOT)
+    if args.stop:
+        if not shutil.which("docker"):
+            raise RuntimeError("Install Docker with the Compose plugin before stopping the workbench")
+        if not os.environ.get("DATABASE_PASSWORD"):
+            raise RuntimeError("Set DATABASE_PASSWORD before stopping the workbench")
+        if not os.environ.get("CORECODER_JWT_KEY"):
+            # Compose validates this variable even for down; its value is not
+            # used by any container during shutdown. Do not create a key file.
+            os.environ["CORECODER_JWT_KEY"] = "compose-stop-placeholder-not-used-by-containers"
+        subprocess.run(["docker", "compose", "-f", str(ROOT / "java-backend" / "compose.yaml"), "down"],
+                       check=True, cwd=ROOT)
+        return
     if args.setup:
         npm = shutil.which("npm")
         if not npm:
@@ -172,18 +225,24 @@ def main():
     if "CORECODER_JWT_KEY" not in os.environ:
         os.environ["CORECODER_JWT_KEY"] = local_jwt_key()
     check_port(3000)
-    process = None
-    try:
-        process = subprocess.Popen(["docker", "compose", "-f", str(ROOT / "java-backend" / "compose.yaml"),
-                                    "up", "--build"], cwd=ROOT)
-        wait_for_http("http://127.0.0.1:3000/", process, timeout=600)
-        print("PaperAgent is ready at http://127.0.0.1:3000/ . Press Ctrl+C to stop.", flush=True)
-        webbrowser.open("http://127.0.0.1:3000/")
-        exit_code = process.wait()
-        if exit_code:
-            raise RuntimeError(f"Compose exited with code {exit_code}")
-    finally:
-        stop_process(process)
+    with compose_config_override() as override:
+        command = ["docker", "compose", "-f", str(ROOT / "java-backend" / "compose.yaml"),
+                   "-f", override, "up", "--build"]
+        if args.detach:
+            subprocess.run([*command, "-d"], check=True, cwd=ROOT)
+            print("PaperAgent containers started. Open http://127.0.0.1:3000/ when ready.", flush=True)
+            return
+        process = None
+        try:
+            process = subprocess.Popen(command, cwd=ROOT)
+            wait_for_http("http://127.0.0.1:3000/", process, timeout=600)
+            print("PaperAgent is ready at http://127.0.0.1:3000/ . Press Ctrl+C to stop.", flush=True)
+            webbrowser.open("http://127.0.0.1:3000/")
+            exit_code = process.wait()
+            if exit_code:
+                raise RuntimeError(f"Compose exited with code {exit_code}")
+        finally:
+            stop_process(process)
 
 
 if __name__ == "__main__":
