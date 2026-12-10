@@ -11,6 +11,8 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.concurrent.Semaphore;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.security.core.Authentication;
@@ -44,9 +46,11 @@ class RateLimitFilter extends OncePerRequestFilter {
     private final int userLimit;
     private final int authIpLimit;
     private final long windowMillis;
+    private final MeterRegistry metrics;
+    private final Semaphore authSlots;
 
-    RateLimitFilter(StringRedisTemplate redis, int globalLimit, int userLimit, int authIpLimit, long windowMillis) {
-        if (globalLimit < 1 || userLimit < 1 || authIpLimit < 1 || windowMillis < 1000) {
+    RateLimitFilter(StringRedisTemplate redis, int globalLimit, int userLimit, int authIpLimit, long windowMillis, int authConcurrency, MeterRegistry metrics) {
+        if (globalLimit < 1 || userLimit < 1 || authIpLimit < 1 || windowMillis < 1000 || authConcurrency < 1) {
             throw new IllegalArgumentException("Rate limits and window must be positive");
         }
         this.redis = redis;
@@ -54,6 +58,9 @@ class RateLimitFilter extends OncePerRequestFilter {
         this.userLimit = userLimit;
         this.authIpLimit = authIpLimit;
         this.windowMillis = windowMillis;
+        this.metrics = metrics;
+        this.authSlots = new Semaphore(authConcurrency);
+        metrics.gauge("paperagent.auth.available_slots", authSlots, Semaphore::availablePermits);
     }
 
     @Override
@@ -85,19 +92,30 @@ class RateLimitFilter extends OncePerRequestFilter {
         try {
             Long retryMillis = redis.execute(LIMIT, keys, limits.toArray());
             if (retryMillis == null) {
+                metrics.counter("paperagent.ratelimit", "outcome", "unavailable").increment();
                 response.setStatus(503);
                 return;
             }
             if (retryMillis > 0) {
+                metrics.counter("paperagent.ratelimit", "outcome", "rejected").increment();
                 response.setHeader("Retry-After", Long.toString(Math.max(1, (retryMillis + 999) / 1000)));
                 response.setStatus(429);
                 return;
             }
         } catch (org.springframework.dao.DataAccessException ex) {
+            metrics.counter("paperagent.ratelimit", "outcome", "unavailable").increment();
             response.setStatus(503);
             return;
         }
-        chain.doFilter(request, response);
+        boolean auth = path.equals("/api/auth/login") || path.equals("/api/auth/register") || path.equals("/api/auth/password");
+        if (auth && !authSlots.tryAcquire()) {
+            metrics.counter("paperagent.auth.overload").increment();
+            response.setStatus(503);
+            response.setHeader("Retry-After", "1");
+            return;
+        }
+        try { chain.doFilter(request, response); }
+        finally { if (auth) authSlots.release(); }
     }
 
     private static String hash(String value) {

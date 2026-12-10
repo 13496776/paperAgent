@@ -13,6 +13,7 @@ import weakref
 import httpx
 
 from corecoder.papers.evaluation import evaluate
+from corecoder.trace_context import trace_id as current_trace_id
 from corecoder.workflow.validation import PLAN, ContractError, check, model_response, tool_result
 
 WORKERS = {
@@ -540,6 +541,8 @@ class Supervisor:
             history = state.setdefault("messages", [])
             history.append({"role": "user", "content": question})
             workflow = {"id": uuid.uuid4().hex, "question": question, "status": "planning", "tasks": [], "trace": []}
+            if current_trace_id.get():
+                workflow["trace_id"] = current_trace_id.get()
             state["workflow"] = workflow
             save()
             try:
@@ -730,6 +733,8 @@ class Supervisor:
             if not workflow.get("id"):
                 workflow["id"] = uuid.uuid4().hex
             workflow["status"] = "running"
+            if current_trace_id.get():
+                workflow.setdefault("trace", []).append({"stage": "resume_request", "trace_id": current_trace_id.get()})
             workflow.pop("error", None)
             save()
             try:

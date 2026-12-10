@@ -3,6 +3,7 @@ package com.paperagent.backend;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
+import io.micrometer.core.instrument.MeterRegistry;
 import javax.crypto.spec.SecretKeySpec;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
@@ -49,17 +50,19 @@ class SecurityConfig {
         return decoder;
     }
 
-    @Bean SecurityFilterChain security(HttpSecurity http, JdbcTemplate db, StringRedisTemplate redis,
+    @Bean SecurityFilterChain security(HttpSecurity http, JdbcTemplate db, StringRedisTemplate redis, MeterRegistry metrics,
             @Value("${app.rate-limit.global-per-window:1200}") int globalLimit,
             @Value("${app.rate-limit.user-per-window:120}") int userLimit,
             @Value("${app.rate-limit.auth-ip-per-window:20}") int authIpLimit,
+            @Value("${app.auth-concurrency:8}") int authConcurrency,
             @Value("${app.rate-limit.window-millis:60000}") long windowMillis) throws Exception {
         http.csrf(csrf -> csrf.disable())
             .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .authorizeHttpRequests(a -> a
                 .dispatcherTypeMatchers(jakarta.servlet.DispatcherType.ERROR).permitAll()
-                .requestMatchers("/api/auth/register", "/api/auth/login", "/actuator/health").permitAll()
+                .requestMatchers("/api/auth/register", "/api/auth/login", "/actuator/health", "/actuator/health/liveness", "/actuator/health/readiness").permitAll()
                 .requestMatchers("/api/admin/**").hasRole("ADMIN")
+                .requestMatchers("/actuator/metrics/**").hasRole("ADMIN")
                 .anyRequest().authenticated())
             .oauth2ResourceServer(o -> o.jwt(j -> j.jwtAuthenticationConverter(jwt -> {
                 String id = jwt.getSubject();
@@ -80,7 +83,7 @@ class SecurityConfig {
                     throw new org.springframework.security.authentication.BadCredentialsException("Invalid or revoked token");
                 return new JwtAuthenticationToken(jwt, List.of(new SimpleGrantedAuthority("ROLE_" + accounts.getFirst().role())), id);
             })));
-        http.addFilterBefore(new RateLimitFilter(redis, globalLimit, userLimit, authIpLimit, windowMillis),
+        http.addFilterBefore(new RateLimitFilter(redis, globalLimit, userLimit, authIpLimit, windowMillis, authConcurrency, metrics),
                 org.springframework.security.web.access.intercept.AuthorizationFilter.class);
         return http.build();
     }

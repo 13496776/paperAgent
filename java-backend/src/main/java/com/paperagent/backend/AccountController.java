@@ -32,13 +32,15 @@ class AccountController implements ApplicationRunner {
     private final PasswordEncoder passwords;
     private final JwtEncoder encoder;
     private final StringRedisTemplate redis;
+    private final AccountWriteService accountWrites;
+    private final RegistrationService registrations;
     private final String issuer, audience, adminUser, adminPassword;
     private final String dummyPasswordHash;
 
-    AccountController(JdbcTemplate db, PasswordEncoder passwords, JwtEncoder encoder, StringRedisTemplate redis,
+    AccountController(JdbcTemplate db, PasswordEncoder passwords, JwtEncoder encoder, StringRedisTemplate redis, AccountWriteService accountWrites, RegistrationService registrations,
         @Value("${app.issuer}") String issuer, @Value("${app.audience}") String audience,
         @Value("${app.admin-user}") String adminUser, @Value("${app.admin-password}") String adminPassword) {
-        this.db = db; this.passwords = passwords; this.encoder = encoder; this.redis = redis;
+        this.db = db; this.passwords = passwords; this.encoder = encoder; this.redis = redis; this.accountWrites = accountWrites; this.registrations = registrations;
         this.issuer = issuer; this.audience = audience; this.adminUser = adminUser; this.adminPassword = adminPassword;
         this.dummyPasswordHash = passwords.encode(UUID.randomUUID().toString());
     }
@@ -72,15 +74,9 @@ class AccountController implements ApplicationRunner {
 
     @PostMapping("/api/auth/register")
     @ResponseStatus(HttpStatus.CREATED)
-    Map<String, String> register(@Valid @RequestBody Credentials input) {
-        UUID id = UUID.randomUUID();
-        try {
-            db.update("INSERT INTO app_user(id, username, password_hash, role) VALUES (?, ?, ?, 'USER')",
-                    id, input.username(), passwords.encode(input.password()));
-        } catch (DuplicateKeyException ex) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "Username already exists");
-        }
-        return Map.of("id", id.toString(), "username", input.username());
+    Map<String, String> register(@Valid @RequestBody Credentials input,
+            @RequestHeader(value = "Idempotency-Key", required = false) String key) {
+        return registrations.register(input.username(), input.password(), key);
     }
 
     @PostMapping("/api/auth/login")
@@ -120,15 +116,10 @@ class AccountController implements ApplicationRunner {
     }
 
     @PutMapping("/api/auth/password")
-    @Transactional
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    void changePassword(@Valid @RequestBody PasswordChange request, @AuthenticationPrincipal Jwt jwt) {
-        List<String> hashes = db.query("SELECT password_hash FROM app_user WHERE id = ?::uuid AND enabled = TRUE FOR UPDATE",
-                (rs, row) -> rs.getString(1), jwt.getSubject());
-        if (hashes.isEmpty() || !passwords.matches(request.currentPassword(), hashes.getFirst()))
-            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Invalid credentials");
-        db.update("UPDATE app_user SET password_hash = ?, auth_version = auth_version + 1 WHERE id = ?::uuid",
-                passwords.encode(request.newPassword()), jwt.getSubject());
+    void changePassword(@Valid @RequestBody PasswordChange request, @AuthenticationPrincipal Jwt jwt,
+                        @RequestHeader(value = "Idempotency-Key", required = false) String key) {
+        registrations.changePassword(UUID.fromString(jwt.getSubject()), request.currentPassword(), request.newPassword(), key);
     }
 
     @GetMapping("/api/admin/users")
@@ -139,18 +130,10 @@ class AccountController implements ApplicationRunner {
 
     record UserStatus(@NotNull Boolean enabled) {}
     @PatchMapping("/api/admin/users/{id}")
-    @Transactional
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    void setEnabled(@PathVariable UUID id, @Valid @RequestBody UserStatus status, @AuthenticationPrincipal Jwt actor) {
-        if (id.toString().equals(actor.getSubject()) && !status.enabled())
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Cannot disable your own account");
-        List<Boolean> previous = db.query("SELECT enabled FROM app_user WHERE id = ? FOR UPDATE",
-                (rs, row) -> rs.getBoolean(1), id);
-        if (previous.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND);
-        if (previous.getFirst() == status.enabled()) return;
-        db.update("UPDATE app_user SET enabled = ? WHERE id = ?", status.enabled(), id);
-        db.update("INSERT INTO account_events(id, actor_id, user_id, enabled) VALUES (?, ?::uuid, ?, ?)",
-                UUID.randomUUID(), actor.getSubject(), id, status.enabled());
+    void setEnabled(@PathVariable UUID id, @Valid @RequestBody UserStatus status, @AuthenticationPrincipal Jwt actor,
+                    @RequestHeader(value = "Idempotency-Key", required = false) String key) {
+        accountWrites.setEnabled(UUID.fromString(actor.getSubject()), id, status.enabled(), key);
     }
 
     @GetMapping("/api/admin/account-events")
@@ -158,11 +141,76 @@ class AccountController implements ApplicationRunner {
         if (page < 0 || page > 100000) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
         return db.queryForList("""
                 SELECT e.id, e.actor_id, actor.username AS actor_username, e.user_id, target.username AS username,
-                       e.enabled, e.created_at, e.published_at
+                       e.enabled, e.created_at, e.published_at, e.event_sequence, e.state, e.attempts, e.last_error, e.trace_id
                 FROM account_events e
                 JOIN app_user actor ON actor.id = e.actor_id
                 JOIN app_user target ON target.id = e.user_id
                 ORDER BY e.created_at DESC, e.id DESC LIMIT 50 OFFSET ?
+                """, page * 50);
+    }
+
+    @GetMapping("/api/admin/account-events/dead")
+    List<Map<String, Object>> deadEvents(@RequestParam(defaultValue = "0") int page) {
+        if (page < 0 || page > 100000) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        return db.queryForList("""
+                SELECT id,user_id,event_sequence,attempts,last_error,created_at,trace_id FROM account_events
+                WHERE state='DEAD' ORDER BY event_sequence LIMIT 50 OFFSET ?
+                """, page * 50);
+    }
+
+    @PostMapping("/api/admin/account-events/{id}/redrive")
+    @Transactional
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void redrive(@PathVariable UUID id, @AuthenticationPrincipal Jwt actor) {
+        int changed = db.update("""
+                UPDATE account_events SET state='PENDING', attempts=0,next_attempt_at=CURRENT_TIMESTAMP,
+                  claim_token=NULL,lease_until=NULL,last_error=NULL WHERE id=? AND state='DEAD'
+                """, id);
+        if (changed != 1) throw new ResponseStatusException(HttpStatus.CONFLICT, "Event is not dead");
+        db.update("INSERT INTO account_event_redrives(id,event_id,actor_id) VALUES (?,?,?::uuid)",
+                UUID.randomUUID(), id, actor.getSubject());
+    }
+
+    @GetMapping("/api/admin/consumer-dead-letters")
+    List<Map<String, Object>> consumerDeadLetters(@RequestParam(defaultValue = "0") int page) {
+        if (page < 0 || page > 100000) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        return db.queryForList("""
+                SELECT id,stream_id,event_id,error,deliveries,state,redrive_attempts,redrive_error,created_at,updated_at FROM account_consumer_dead_letters
+                ORDER BY created_at DESC LIMIT 50 OFFSET ?
+                """, page * 50);
+    }
+
+    @PostMapping("/api/admin/consumer-dead-letters/{id}/redrive")
+    @Transactional
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    void redriveConsumer(@PathVariable UUID id, @AuthenticationPrincipal Jwt actor) {
+        UUID redriveId = UUID.randomUUID();
+        int changed = db.update("""
+                UPDATE account_consumer_dead_letters SET state='REDRIVE',redrive_id=?,redrive_attempts=0,
+                  redrive_next_at=CURRENT_TIMESTAMP,redrive_error=NULL,updated_at=CURRENT_TIMESTAMP
+                WHERE id=? AND state='DEAD'
+                """, redriveId, id);
+        if (changed != 1) throw new ResponseStatusException(HttpStatus.CONFLICT, "Dead letter cannot be redriven");
+        db.update("INSERT INTO account_consumer_redrives(id,dead_letter_id,actor_id) VALUES (?,?,?::uuid)",
+                redriveId, id, actor.getSubject());
+    }
+
+    @GetMapping("/api/admin/reconciliation-issues")
+    List<Map<String, Object>> reconciliationIssues(@RequestParam(defaultValue = "0") int page) {
+        if (page < 0 || page > 100000) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        return db.queryForList("""
+                SELECT issue_type,target_id,state,first_seen,last_seen FROM account_reconciliation_issues
+                WHERE state='OPEN' ORDER BY last_seen DESC LIMIT 50 OFFSET ?
+                """, page * 50);
+    }
+
+    @GetMapping("/api/admin/uncertain-agent-requests")
+    List<Map<String, Object>> uncertainAgentRequests(@RequestParam(defaultValue = "0") int page) {
+        if (page < 0 || page > 100000) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        return db.queryForList("""
+                SELECT actor_id,idempotency_key,state,created_at,updated_at FROM agent_request_idempotency
+                WHERE state='UNKNOWN' OR (state='IN_FLIGHT' AND created_at < CURRENT_TIMESTAMP - INTERVAL '15 minutes')
+                ORDER BY created_at LIMIT 50 OFFSET ?
                 """, page * 50);
     }
 }

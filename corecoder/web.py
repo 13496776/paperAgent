@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 import re
@@ -12,11 +13,12 @@ from datetime import date
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
+from uuid import uuid4
 
 import httpx
 import jwt
 import redis
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AuthenticationError, RateLimitError
 from pydantic import BaseModel, Field
@@ -24,12 +26,33 @@ from pydantic import BaseModel, Field
 from .llm import LLM
 from .persistent import JWTAuthenticator, SessionStore
 from .runtime_config import apply_runtime_config
+from .trace_context import trace_id as trace_context
 from .workflow.engine import ResearchTools, Supervisor, error_message
 
 apply_runtime_config()
 app = FastAPI(title="Paper Research Agent")
 security = HTTPBearer()
 _bootstrap_lock = threading.Lock()
+logger = logging.getLogger("paperagent.request")
+
+
+@app.middleware("http")
+async def trace_request(request: Request, call_next):
+    supplied = request.headers.get("x-trace-id", "")
+    trace_id = supplied if re.fullmatch(r"[0-9a-f]{32}", supplied) and supplied != "0" * 32 else uuid4().hex
+    request.state.trace_id = trace_id
+    context_token = trace_context.set(trace_id)
+    started = time.monotonic()
+    status = 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        response.headers["X-Trace-Id"] = trace_id
+        return response
+    finally:
+        trace_context.reset(context_token)
+        logger.info("request trace_id=%s method=%s status=%s duration_ms=%s",
+                    trace_id, request.method, status, round((time.monotonic() - started) * 1000))
 
 
 def default_provider() -> Literal["openai", "deepseek"]:

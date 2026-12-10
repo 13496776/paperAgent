@@ -2,6 +2,7 @@
 import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { createWorkflowSync } from './workflowSync.mjs'
 import { uploadPapers, type UploadStatus } from './batchUpload.mjs'
+import { createIdempotencyKeys } from './idempotency.mjs'
 type Activity = { stage: string; detail: string; status: string; started_at: number; duration_ms?: number; elapsed_ms?: number }
 type Task = { id: string; worker: string; goal: string; depends_on: string[]; status: string; result?: string; error?: string; activities?: Activity[]; calls?: {id?: string; name?: string; status: string; error?: string}[] }
 type Workflow = { question: string; status: string; tasks: Task[]; revision?: number; result?: string; error?: string; trace?: unknown[]; control_requested?: string }
@@ -28,6 +29,7 @@ const newPassword = ref('')
 const passwordMessage = ref('')
 const session = ref<string>(crypto.randomUUID())
 const sync = createWorkflowSync()
+const idempotencyKeys = createIdempotencyKeys()
 const provider = ref('deepseek')
 const question = ref('')
 const workflow = ref<Workflow | null>(null)
@@ -58,6 +60,7 @@ const ccfVerified = ref(false)
 const papers = ref<{id: string; title: string; authors: string | string[]; doi: string; source: string; venue?: string; paperlist_metadata?: Record<string, unknown>; year?: number | null; month?: number | null; date_source?: string; content_scope?: string; page_count?: number | null; ccf_rank?: string | null; status?: string; error?: string | null}[]>([])
 const corpusLoaded = ref(false)
 const notice = ref('')
+function definiteClientFailure(status: number) { return status >= 400 && status < 500 && status !== 409 && status !== 429 }
 function paperlistDetails(metadata?: Record<string, unknown>): string {
   if (!metadata) return ''
   const values: string[] = []
@@ -174,12 +177,22 @@ async function loadAdmin(page = 0) {
   }
 }
 async function setUserEnabled(user: {id: string; enabled: boolean}) {
+  const activeToken = token.value
   try {
-    const response = await fetch(`/api/admin/users/${encodeURIComponent(user.id)}`, {
-      method: 'PATCH', headers: { Authorization: `Bearer ${token.value}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled: !user.enabled }),
+    const path = `/api/admin/users/${encodeURIComponent(user.id)}`
+    const body = JSON.stringify({ enabled: !user.enabled })
+    const receipt = await idempotencyKeys.acquire(username.value, 'PATCH', path, body)
+    if (token.value !== activeToken) throw new Error('登录状态已改变。')
+    const response = await fetch(path, {
+      method: 'PATCH', headers: { Authorization: `Bearer ${activeToken}`, 'Content-Type': 'application/json', 'Idempotency-Key': receipt.key },
+      body,
     })
-    if (!response.ok) throw new Error('操作失败，请检查账号状态和权限。')
+    if (token.value !== activeToken) throw new Error('登录状态已改变。')
+    if (!response.ok) {
+      if (definiteClientFailure(response.status)) receipt.release()
+      throw new Error(response.status === 409 ? '请求正在执行或结果未确认，请先刷新账号状态。' : '操作失败，请检查账号状态和权限。')
+    }
+    receipt.release()
     await loadAdmin(adminPage.value)
   } catch (e) { adminError.value = e instanceof Error ? e.message : '操作失败' }
 }
@@ -202,14 +215,19 @@ async function newSession() {
   const activeToken = token.value
   sessionBusy.value = true; sessionError.value = ''
   try {
+    const receipt = await idempotencyKeys.acquire(username.value, 'POST', '/api/sessions', '{}')
+    if (token.value !== activeToken) return
     const response = await fetch('/api/sessions', {
-      method: 'POST', headers: { Authorization: `Bearer ${activeToken}`, 'Content-Type': 'application/json' },
+      method: 'POST', headers: { Authorization: `Bearer ${activeToken}`, 'Content-Type': 'application/json', 'Idempotency-Key': receipt.key },
       body: '{}',
     })
     if (token.value !== activeToken) return
+    if (!response.ok && definiteClientFailure(response.status)) receipt.release()
     if (response.status === 401) { clearAuth(); return }
-    if (!response.ok) throw new Error('创建会话失败，请稍后重试。')
+    if (!response.ok) throw new Error(response.status === 409 ? '创建请求正在执行或结果未确认，请先查看会话列表。' : '创建会话失败，请稍后重试。')
     const data = await response.json()
+    if (typeof data.id !== 'string') throw new Error('创建会话结果无效，请先检查会话列表。')
+    receipt.release()
     if (token.value !== activeToken) return
     session.value = data.id
     question.value = ''; view.value = 'research'
@@ -239,11 +257,18 @@ onMounted(async () => {
 async function corpusRequest(path: string, body?: BodyInit, method?: string, activeToken = token.value) {
   if (token.value !== activeToken) throw new Error('登录状态已改变。')
   const headers: Record<string, string> = { Authorization: `Bearer ${activeToken}` }
-  const response = await fetch(`/api/corpus${path}`, { method: method || (body ? 'POST' : 'GET'), headers, body })
+  const verb = method || (body ? 'POST' : 'GET')
+  const receipt = verb === 'DELETE' ? await idempotencyKeys.acquire(username.value, verb, `/api/corpus${path}`) : null
+  if (token.value !== activeToken) throw new Error('登录状态已改变。')
+  if (receipt) headers['Idempotency-Key'] = receipt.key
+  const response = await fetch(`/api/corpus${path}`, { method: verb, headers, body })
   const data = await response.json().catch(() => ({ detail: `服务请求失败（HTTP ${response.status}）` }))
   if (token.value !== activeToken) throw new Error('登录状态已改变。')
+  if (!response.ok && definiteClientFailure(response.status)) receipt?.release()
   if (response.status === 401) clearAuth()
-  if (!response.ok) throw new Error(response.status === 401 ? '登录状态已失效，请重新登录。' : data.detail || '请求失败')
+  if (!response.ok) throw new Error(response.status === 401 ? '登录状态已失效，请重新登录。' :
+    response.status === 409 && receipt ? '请求正在执行或结果未确认，请先刷新查看文献库。' : data.detail || '请求失败')
+  receipt?.release()
   return data
 }
 async function corpusAction(action: 'load' | 'upload' | 'delete', id = '') {
@@ -316,15 +341,27 @@ const names: Record<string,string> = { ingestion: '数据接入', analysis: '推
 const labels: Record<string,string> = { pending: '等待中', running: '执行中', completed: '已完成', failed: '失败', awaiting_approval: '等待确认', cancelled: '已取消', paused: '已暂停', planning: '规划中', interrupted: '已中断' }
 async function request(path: string, body?: object, reload = false) {
   const sessionId = session.value
+  const activeToken = token.value
   const requestId = sync.begin(sessionId, reload)
-  const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}${path}`, {
-    method: body ? 'POST' : 'GET', headers: { Authorization: `Bearer ${token.value}`, 'Content-Type': 'application/json' },
-    body: body ? JSON.stringify(body) : undefined,
+  const url = `/api/sessions/${encodeURIComponent(sessionId)}${path}`
+  const payload = body ? JSON.stringify(body) : undefined
+  const receipt = body ? await idempotencyKeys.acquire(username.value, 'POST', url, payload) : null
+  if (token.value !== activeToken) throw new Error('登录状态已改变。')
+  const headers: Record<string, string> = { Authorization: `Bearer ${activeToken}`, 'Content-Type': 'application/json' }
+  if (receipt) headers['Idempotency-Key'] = receipt.key
+  const response = await fetch(url, {
+    method: body ? 'POST' : 'GET', headers,
+    body: payload,
     signal: body ? undefined : AbortSignal.timeout(10000),
   })
-  const data = await response.json().catch(() => ({ detail: `服务请求失败（HTTP ${response.status}）` }))
+  let parsed = false
+  const data = await response.json().then(value => { parsed = true; return value }).catch(() => ({ detail: `服务请求失败（HTTP ${response.status}）` }))
+  if (token.value !== activeToken) throw new Error('登录状态已改变。')
+  if (!response.ok && definiteClientFailure(response.status)) receipt?.release()
   if (response.status === 401) clearAuth()
-  if (!response.ok) throw new Error(response.status === 401 ? '登录状态已失效，请重新登录。' : data.detail || '请求失败')
+  if (!response.ok) throw new Error(response.status === 401 ? '登录状态已失效，请重新登录。' :
+    response.status === 409 && receipt ? '请求正在执行或结果未确认，请先刷新查看会话状态。' : data.detail || '请求失败')
+  if (parsed) receipt?.release()
   return { data, sessionId, requestId }
 }
 function applyWorkflow(result: { sessionId: string; requestId: number }, next: Workflow | null) {

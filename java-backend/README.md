@@ -45,20 +45,47 @@ curl -X POST http://127.0.0.1:8080/api/auth/login -H 'Content-Type: application/
 
 业务入口默认使用 60 秒固定窗口，全局 1200 次、每用户 120 次、登录及注册每来源 IP 20 次。配置项分别为 `app.rate-limit.global-per-window`、`user-per-window`、`auth-ip-per-window` 和 `window-millis`。超限返回 429 与 Retry-After，限流 Redis 不可用时返回 503。来源 IP 使用 TCP 直连地址，不信任客户端提供的转发头；反向代理部署下需由可信网关负责真实客户端 IP 限流。JWT 校验在这个过滤器之前，网关仍应限制无效令牌及整体入口流量。固定窗口边界可能出现短时突发。
 
-管理员启停账户时，在 PostgreSQL 同一事务中锁定用户行、更新状态并写入账户事件表。状态未变化的重复请求不产生新事件。后台轮询使用 `FOR UPDATE SKIP LOCKED` 分配待投递事件，通过 Redis Lua 将事件写入 `account-events:{events}:stream` 并保存事件 ID 标记，随后标记 PostgreSQL 记录为已发布。投递失败保留待投递记录并重试；Redis 写入成功而数据库标记失败时，重试通过事件 ID 避免重复写入 Stream。管理员可通过 GET /api/admin/account-events 查看事件及发布时间。
+### 幂等、事务与过载
 
-该事件通道用于账户状态变更。下游消费者需要按 event_id 幂等处理并自行确认消费；当前没有实现下游消费者、死信队列或事件清理。去重标记与 Stream 必须一同持久化和备份，不设置自动过期或截断。Redis 数据在数据库标记已发布后丢失时，需要从 PostgreSQL 事件表进行人工对账和重放。部署时应配置 Redis 持久化、容量监控及非淘汰策略。
+管理员启停账户可传 `Idempotency-Key`（8～128 位字母、数字或 `._~-`），相同账户、操作、键与请求体返回原结果；同键不同请求返回 409。用户行锁、业务状态、幂等键、Outbox 记录及容量计数在**同一 PostgreSQL 事务**提交，失败回滚；该事务不调用 Redis 或其他远程服务。保留无键请求以兼容旧客户端，业务状态不变时也不会再次生成事件；无键请求不提供通用响应重放保证。幂等记录目前不会自动过期，应在制定重放窗口和数据保留策略后归档，不能随意清理正在使用的键。
+
+Agent 代理的 POST/DELETE 可使用相同头部约定。每个用户的键绑定方法、路径、查询、Content-Type 及请求体 SHA-256；同键同内容在结果确定时重放状态和正文，返回 `Idempotency-Replayed: true`，同键不同内容返回 409。仅支持非 multipart、最大 1 MiB 的请求和最大 1 MiB 的可重放响应。上游 5xx、超时、响应过大或服务重启导致的未确认请求保留为 UNKNOWN/IN_FLIGHT，不自动重发；管理员可查看 `/api/admin/uncertain-agent-requests`，核对会话或文献库后再决定如何处理。**无法跨 HTTP 和数据库提供 exactly-once**；这些代理记录不覆盖未携带键的请求、PDF multipart 上传或 Agent 内部直接触发的写入。注册和密码修改可单独传入幂等键；修改密码后旧令牌失效，重试须先用新密码重新登录。其回执保留 BCrypt 密码哈希，需保护数据库及备份，并制定安全的回执保留与清理策略。响应正文以明文保存在 PostgreSQL 中，数据库及备份需要与论文内容同等保护。前端对账户状态、创建会话、工作流 JSON 写请求和删除论文使用会话级幂等键：同一标签页内遇到不确定结果后，相同请求会复用键，确认成功才释放；标签页关闭或浏览器存储不可用时无法保证跨会话复用。其他调用方必须自行保存并重用同一键。
+
+账户事件尚未被本系统投影消费者成功处理（含发布端与消费端积压、死信）的数量达到 `app.account-events.max-outstanding`（默认 10000）后，新状态变更在本地事务中返回 503；不改变状态、键或事件。容量在消费者完成数据库去重和投影的同一事务中释放；迁移前已经标记发布的历史事件不占用新配额。该单行计数器提供严格上限，也会串行化账户状态写入，需要压测。认证入口每实例由 `app.auth-concurrency`（默认 8）个信号量保护，Agent 代理每实例 64 个并发槽；过载时快速返回 503。Redis 固定窗口只限制速率，不能取代入口连接数限制或 CPU/IO 全面的隔离。
+
+### 账户事件 Outbox、消费与对账
+
+账户状态、审计事件和容量计数一起落库。发布器以小批量、`FOR UPDATE SKIP LOCKED` 和租约领取已提交事件，**数据库事务结束后**调用 Redis，随后在短事务中记录发布完成；容量由消费事务释放。失败以有上限的指数退避和抖动重试；默认 8 次后转为数据库 `DEAD`。按账户的事件序列阻止后续事件越过未发布或死信事件，代价是同一账户会发生队头阻塞。多实例使用领取令牌和 CAS 避免过期领取者错误更新状态；Redis 标记辅助去重，系统仍按**至少一次投递**设计，消费者必须幂等。
+
+内置 `account-projection-v1` Redis Stream 消费组，用 PostgreSQL `(consumer_name,event_id)` 唯一约束与账户投影的序列 CAS 在一次本地事务中完成去重和更新；提交后 ACK，崩溃重放安全。未确认记录按有限批次回收并退避，超过上限先持久化到 `account_consumer_dead_letters` 再 ACK。发布器、消费者、对账各占独立单线程定时执行器，只调度固定的三个周期任务。
+
+管理员接口：
+
+- `GET /api/admin/account-events`、`GET /api/admin/account-events/dead`：查看状态及生产端死信。
+- `POST /api/admin/account-events/{id}/redrive`：有审计记录地将生产端死信重新排队；同账户后续事件此前保持阻塞。
+- `GET /api/admin/consumer-dead-letters`、`POST /api/admin/consumer-dead-letters/{id}/redrive`：查看消费死信并异步重新投递，记录操作人；仍失败的消息会再次进入死信。
+- `GET /api/admin/reconciliation-issues`：查看未消费的已发布事件、账户投影不一致和 Outbox 容量计数不一致。对账每批最多处理 100 条，问题写入数据库并自动标记解决；不自动猜测第三方或丢失数据的修复方式。
+
+V6 升级会按旧事件 `created_at,id` 回填序号并更新历史表；旧 `created_at` 是事务时间而不是提交序号，因此不能保证还原真实提交顺序。该迁移会持有数据库锁，升级前应备份、评估数据量并安排维护窗口，当前不是零停机迁移。Redis Stream 和去重标记都必须持久化并一同备份，禁止无计划的裁剪或淘汰。若 Redis 在 PostgreSQL 已标记发布后丢失事件，对账能发现未消费记录，但对于发布超过五分钟仍无消费记录、且没有未处理消费死信的事件，恢复任务每批最多重投 20 条，使用五分钟 Redis 限频标记与消费端数据库去重；重投仍可能重复，不代表 exactly-once。Redis 和数据库同时受损或消费死信仍需人工处理；当前不提供上游第三方对账。当前没有历史事件归档、死信清理或自动工单通知。
+
+### 可观测与运行
+
+入口接受合法 32 位小写十六进制 `X-Trace-Id`，无效或缺失时生成新值，并在响应、Java 日志、FastAPI 日志、Agent 工作流及账户事件中传递。日志不记录请求正文或凭证。这是**关联 ID**，不是已接入 OpenTelemetry 的完整分布式追踪；外部模型、arXiv、Paperlist 以及数据库驱动未自动形成跨服务 span。
+
+`/actuator/health/liveness` 与 `/actuator/health/readiness` 区分存活和依赖就绪，后者检查 PostgreSQL 与 Redis；`/actuator/metrics` 及子路径仅管理员可读。Micrometer 指标包括 `paperagent.outbox.pending/dead/inflight/oldest_seconds`、`paperagent.outbox.publish`、`paperagent.outbox.admission`、`paperagent.consumer.pending/dead`、`paperagent.consumer`、`paperagent.consumer.redrive`、`paperagent.reconciliation.open`、`paperagent.ratelimit`、`paperagent.auth.overload`、`paperagent.agent.overload`、`paperagent.agent.idempotency`、`paperagent.agent.breaker`，以及 Spring HTTP/连接池指标。容量以消费者数据库事务完成为准，不直接限制 Redis 待确认列表：如果投影成功但 XACK 持续失败，待确认消息仍可能积压，应对 `paperagent.consumer.pending` 配置告警并限制入口。没有内置 Prometheus 导出器、采集、告警和仪表板；需要在部署中配置。
+
+Agent 上游按实例设置信号量、5 秒连接超时、10 分钟请求超时及默认 600 秒的响应体读取期限（`app.agent-read-timeout-seconds`）。连续失败默认达到 5 次打开熔断，30 秒后允许单次探测；该熔断器按实例统计，**不会重试写入**。HTTP 请求超时不等于远端任务停止。停机开启 Spring graceful shutdown，三个定时线程等待已运行任务；实际负载均衡器摘流、外部消费者和编排平台发布流程需由部署环境配置和演练。
 
 ## 面向完整生产系统还需要建设
 
 - 账号：邮箱验证、密码重置、管理员操作审计、账户锁定、细粒度权限和安全的凭据轮换。
-- 流量：网关限制无效认证请求、按可信来源限流，设置请求体大小限制、反向代理超时、TLS、连接池和上游熔断。Redis 配额限制请求速率，Java 信号量只限制单个实例中正在执行的 Agent 请求。
+- 流量：网关限制无效认证请求、按可信来源限流，完善网关连接数限制、反向代理超时、TLS、熔断的分布式指标和策略。Redis 配额限制请求速率，Java 信号量只限制单个实例中正在执行的 Agent 请求。
 - 长任务：持久化任务队列、幂等任务 ID、重试及退避、失败队列、取消传播和重启恢复。HTTP 超时不等于 Agent 任务终止。批量导入可交由独立 worker，按 CPU、内存和模型容量限制并发。
 - 数据：为 PostgreSQL 建立备份与恢复流程，按数据规模评估向量索引、查询计划和文件存储。完成数据迁移核验和容量测试后再启用多副本。Redis 不作为永久结果的唯一存储。
 - 运维：集中日志与脱敏、指标和链路追踪、告警、备份恢复演练、依赖漏洞扫描以及容量和压力测试。保护 Prometheus 等管理端点。
 - 安全：限制注册滥用和登录爆破，保护服务间通信并隔离内网，设置密钥管理、备份权限和网络策略；Redis 示例用于单机开发，生产需要认证、TLS 和资源限制。
 
-本项目提供账号与 Agent 对接的可运行基础，尚未实现持久任务队列、完整网关限流和这些运维功能。
+当前账户事件链路有有限的持久投递与对账能力，但 Agent 长任务、PDF 入库及其他业务写路径尚未全部纳入统一幂等和消息事务；不能宣称全系统 exactly-once 或已具备完整生产运维能力。
 
 ## 集成验证
 
@@ -69,3 +96,7 @@ PAPER_TEST_URL=http://127.0.0.1:8080 PAPER_TEST_REDIS=redis://127.0.0.1:6379/0  
 ```
 
 测试会创建用户并临时替换账户事件 Stream，只能对独立的测试环境运行。
+
+### 可靠性集成测试
+
+`tests/test_reliability_integration.py` 只能指向独立的临时 PostgreSQL、Redis 和后端；破坏性场景会替换 Redis Stream。可运行 `python java-backend/tests/fake_agent.py` 并将 Agent 上游指向 `http://127.0.0.1:18105`，然后在专用后端启用较短间隔：`--app.account-events.poll-millis=300 --app.account-events.max-attempts=2 --app.account-events.max-outstanding=2 --app.account-events.consumer-poll-millis=300 --app.account-events.consumer-reclaim-seconds=1 --app.account-events.consumer-max-deliveries=2 --app.account-events.reconcile-millis=500 --app.agent-breaker.failure-threshold=3 --app.agent-breaker.cooldown-seconds=1 --app.agent-read-timeout-seconds=1`。设置 `PAPER_TEST_URL`、`PAPER_TEST_REDIS`、`PAPER_TEST_POSTGRES_DSN`、`PAPER_TEST_ADMIN_PASSWORD`、`PAPER_TEST_FAKE_AGENT=1`、`PAPER_TEST_ALLOW_DESTRUCTIVE=1` 和 `PAPER_TEST_MAX_OUTSTANDING=2`、`PAPER_TEST_BREAKER_COOLDOWN=1`、`PAPER_TEST_READ_TIMEOUT=1` 后执行 `python -m pytest java-backend/tests/test_reliability_integration.py -q`。严禁使用现网或有价值的数据。

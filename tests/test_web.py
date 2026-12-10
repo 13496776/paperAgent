@@ -48,9 +48,11 @@ def test_authenticated_session_plan(tmp_path, monkeypatch):
     assert client.get("/api/sessions/demo").status_code in (401, 403)
     token = jwt.encode({"sub": "alice", "iss": "issuer", "aud": "app", "iat": int(time.time()),
                         "exp": int(time.time()) + 60}, key, algorithm="HS256")
-    headers = {"Authorization": f"Bearer {token}"}
+    headers = {"Authorization": f"Bearer {token}", "X-Trace-Id": "a" * 32}
     response = client.post("/api/sessions/demo/plan", json={"question": "Research?"}, headers=headers)
     assert response.status_code == 200
+    assert response.headers["X-Trace-Id"] == "a" * 32
+    assert response.json()["trace_id"] == "a" * 32
     assert response.json()["status"] == "awaiting_approval"
     assert client.get("/api/sessions/demo", headers=headers).json()["workflow"]["question"] == "Research?"
 
