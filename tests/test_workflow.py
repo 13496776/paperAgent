@@ -9,6 +9,7 @@ pytest.importorskip("jwt")
 from corecoder.llm import LLMResponse, ToolCall
 from corecoder.persistent import SessionStore
 from corecoder.workflow.engine import ResearchTools, Supervisor, validate_plan
+from corecoder.workflow.presentation import has_unrequested_explanation
 
 
 class Scripted:
@@ -668,8 +669,7 @@ def test_delivery_rewrites_internal_retrieval_report(tmp_path):
                 self.delivery_context = json.loads(messages[1]['content'])
                 return LLMResponse(content=f'paper_id={paper_hash}，来自 list_corpus_papers [E1]')
             return LLMResponse(content='这篇论文由 Alice Smith、Bob Chen 撰写，发表于 Example Conference 2025。'
-                                       '摘要：论文提出利用图结构捕捉眼底图像中病灶的空间分布。'
-                                       '本地文献库仅有摘要，没有全文。')
+                                       '摘要：论文提出利用图结构捕捉眼底图像中病灶的空间分布。')
 
     model = Model()
     store = SessionStore(fakeredis.FakeRedis(), tmp_path / 'delivery.sqlite')
@@ -698,3 +698,39 @@ def test_delivery_never_publishes_repeated_unsafe_draft(tmp_path):
     assert secret_id not in workflow['result']
     assert secret_id not in workflow['tasks'][0]['result']
     assert secret_id not in json.dumps(workflow['tasks'][0]['messages'], ensure_ascii=False)
+
+
+def test_metadata_answer_omits_unrequested_report_and_abstract_interpretation(tmp_path):
+    question = '请给出示例论文的作者、发表时间、会议和摘要'
+    plan = {'tasks': [{'id': 'd', 'worker': 'delivery', 'goal': 'answer', 'depends_on': []}]}
+
+    class Model:
+        def __init__(self):
+            self.calls = 0
+
+        def chat(self, messages, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(content=json.dumps(plan))
+            assert '只回答用户明确要求的内容' in messages[0]['content']
+            assert '不要附加中文要点' in messages[0]['content']
+            if self.calls == 2:
+                return LLMResponse(content='作者：Alice。会议：示例会议。摘要：原文。\n'
+                                           '### 中文要点\n方法分析。\n### 证据与覆盖度说明\n未进行在线检索。'
+                                           'DOI 为空，页数也没有记录。')
+            return LLMResponse(content='作者：Alice。发表时间：2025 年。会议：示例会议。摘要：原文。')
+
+    model = Model()
+    supervisor = Supervisor(model, SessionStore(fakeredis.FakeRedis(), tmp_path / 'concise.sqlite'))
+    supervisor.start('alice', 'session', question)
+    result = supervisor.resume('alice', 'session')['result']
+    assert model.calls == 3
+    assert result == '作者：Alice。发表时间：2025 年。会议：示例会议。摘要：原文。'
+
+
+def test_explicit_interpretation_and_requested_missing_field_are_allowed():
+    assert not has_unrequested_explanation('### 中文要点\n这是方法分析。', '请解读这篇论文的摘要')
+    assert not has_unrequested_explanation('DOI 未提供。', '请给出 DOI')
+    assert has_unrequested_explanation('DOI 未提供。', '请给出作者和摘要')
+    assert has_unrequested_explanation('本地文献库仅有摘要，没有导入全文。', '请给出作者和摘要')
+    assert not has_unrequested_explanation('本地文献库仅有摘要，没有导入全文。', '这篇论文有全文吗？')

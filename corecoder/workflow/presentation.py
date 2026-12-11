@@ -60,3 +60,36 @@ def delivery_evidence(value, question=""):
 def has_internal_artifacts(answer):
     """Reject obvious raw tool fields, opaque hashes and internal evidence markers."""
     return bool(_INTERNAL_TERMS.search(answer or ""))
+
+
+_INTERPRETATION_REQUEST = re.compile(r"解读|分析|评述|点评|总结|概括|要点|解释|讨论|贡献|意义|interpret|analy[sz]e|summari[sz]e|explain", re.IGNORECASE)
+_PROCESS_REQUEST = re.compile(r"检索过程|覆盖度|覆盖范围|索引状态|证据来源|缺失字段|核查过程|search process|coverage", re.IGNORECASE)
+_ANALYSIS_SECTION = re.compile(r"(?m)^\s{0,3}(?:#{1,6}\s*)?(?:中文要点|摘要要点)(?:\s|[：:]|$)")
+_PROCESS_SECTION = re.compile(r"(?m)^\s{0,3}(?:#{1,6}\s*)?(?:证据与覆盖度说明|证据与工具记录|检索覆盖与索引缺口|缺失字段汇总)(?:\s|[：:]|$)")
+_PROCESS_NARRATION = re.compile(r"本次为纯本地检索|未进行在线检索|未执行导入|未发现索引缺失告警|没有歧义匹配")
+_FULL_TEXT_LIMIT = re.compile(r"仅有摘要|没有导入全文|无全文|无法提供正文|无法提供实验细节")
+_MISSING_FIELD = r"未提供|未记录|没有记录|为空|缺失|无法提供"
+
+
+def has_unrequested_explanation(answer, question):
+    """Catch common report sections in a simple bibliographic answer."""
+    question, answer = question or "", answer or ""
+    if not _INTERPRETATION_REQUEST.search(question) and _ANALYSIS_SECTION.search(answer):
+        return True
+    if _PROCESS_REQUEST.search(question):
+        return False
+    if _PROCESS_SECTION.search(answer) or _PROCESS_NARRATION.search(answer):
+        return True
+    if not re.search(r"全文|正文|实验|数据集|索引|覆盖", question) and _FULL_TEXT_LIMIT.search(answer):
+        return True
+    for field in ("DOI", "CCF", "代码链接", "期刊信息"):
+        if field.casefold() in question.casefold():
+            continue
+        if re.search(rf"{re.escape(field)}.{{0,40}}(?:{_MISSING_FIELD})|(?:{_MISSING_FIELD}).{{0,40}}{re.escape(field)}",
+                     answer, re.IGNORECASE):
+            return True
+    return False
+
+
+def needs_rewrite(answer, question):
+    return has_internal_artifacts(answer) or has_unrequested_explanation(answer, question)
