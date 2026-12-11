@@ -121,7 +121,8 @@ def test_evidence_reaches_delivery_through_analysis(tmp_path):
             if 'retrieval research worker' in system and messages[-1]['role'] != 'tool':
                 return LLMResponse(tool_calls=[ToolCall('c', 'retrieve_chunks', {'query': 'x'})])
             if 'delivery research worker' in system:
-                assert json.loads(messages[1]['content'])['previous_evidence'][0]['id'] == 'p1'
+                evidence = json.loads(messages[1]['content'])['previous_evidence'][0]
+                assert evidence['text'] == 'x' and 'id' not in evidence
             return LLMResponse(content='answer')
     store = SessionStore(fakeredis.FakeRedis(), tmp_path / 'memory.sqlite')
     supervisor = Supervisor(Model(), store, ResearchTools(Retriever()))
@@ -621,4 +622,79 @@ def test_incomplete_index_coverage_is_in_final_and_evidence(tmp_path):
     result = supervisor.resume('alice', 'session')
     assert '1 篇论文的向量索引未就绪' in result['result']
     context = json.loads(result['tasks'][1]['messages'][1]['content'])
-    assert context['previous_evidence'][0]['id'] == 'c1'
+    assert context['previous_evidence'][0]['text'] == 'evidence'
+    assert 'id' not in context['previous_evidence'][0]
+
+
+def test_delivery_rewrites_internal_retrieval_report(tmp_path):
+    title = 'An Example Paper on Retinal Image Classification'
+    paper_hash = 'a' * 64
+
+    class Corpus:
+        def list_papers(self):
+            return {'count': 2, 'papers': [
+                {'id': paper_hash, 'title': title, 'authors': ['Alice Smith', 'Bob Chen'],
+                 'venue': 'Example Conference', 'year': 2025, 'month': 2, 'content_scope': 'abstract',
+                 'created_at': 1796955044, 'index_version': 'semantic-v1',
+                 'paperlist_metadata': {'conference': {'name': 'Example Conference', 'year': 2025}, 'paper_id': 12345}},
+                {'id': 'other', 'title': 'An unrelated article', 'authors': ['Someone Else']} ]}
+
+        def retrieve(self, query, paper_id=None):
+            return {'hits': [{'id': 'chunk1', 'paper_id': paper_hash, 'title': title,
+                              'text': 'The method captures lesion distribution in retinal images.',
+                              'content_scope': 'abstract'}],
+                    'coverage': {'pending_count': 0, 'metadata_only_count': 0, 'warnings': []}}
+
+    plan = {'tasks': [{'id': 'r', 'worker': 'retrieval', 'goal': 'find paper', 'depends_on': []},
+                      {'id': 'd', 'worker': 'delivery', 'goal': 'answer user', 'depends_on': ['r']}]}
+
+    class Model:
+        def __init__(self):
+            self.calls = 0
+            self.delivery_context = None
+
+        def chat(self, messages, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(content=json.dumps(plan))
+            if self.calls == 2:
+                return LLMResponse(tool_calls=[ToolCall('list', 'list_corpus_papers', {})])
+            if self.calls == 3:
+                return LLMResponse(tool_calls=[ToolCall('retrieve', 'retrieve_chunks',
+                                                       {'query': 'retinal image', 'paper_id': paper_hash})])
+            if self.calls == 4:
+                return LLMResponse(content='检索完成')
+            if self.calls == 5:
+                self.delivery_context = json.loads(messages[1]['content'])
+                return LLMResponse(content=f'paper_id={paper_hash}，来自 list_corpus_papers [E1]')
+            return LLMResponse(content='这篇论文由 Alice Smith、Bob Chen 撰写，发表于 Example Conference 2025。'
+                                       '摘要：论文提出利用图结构捕捉眼底图像中病灶的空间分布。'
+                                       '本地文献库仅有摘要，没有全文。')
+
+    model = Model()
+    store = SessionStore(fakeredis.FakeRedis(), tmp_path / 'delivery.sqlite')
+    supervisor = Supervisor(model, store, ResearchTools(Corpus()))
+    supervisor.start('alice', 'session', f'请给出 {title} 的作者、发表时间、会议和摘要')
+    result = supervisor.resume('alice', 'session')
+    assert model.calls == 6
+    assert model.delivery_context['question'].startswith('请给出')
+    assert model.delivery_context['dependencies']['r']['evidence'][0]['result']['papers'][0]['authors'] == ['Alice Smith', 'Bob Chen']
+    assert len(model.delivery_context['dependencies']['r']['evidence'][0]['result']['papers']) == 1
+    assert paper_hash not in json.dumps(model.delivery_context, ensure_ascii=False)
+    assert 'paper_id' not in result['result'] and paper_hash not in result['result']
+    assert 'Example Conference 2025' in result['result'] and '摘要' in result['result']
+    assert result['tasks'][1]['result'] == result['result']
+
+
+def test_delivery_never_publishes_repeated_unsafe_draft(tmp_path):
+    secret_id = 'a' * 64
+    plan = {'tasks': [{'id': 'd', 'worker': 'delivery', 'goal': 'answer', 'depends_on': []}]}
+    model = Scripted([LLMResponse(content=json.dumps(plan)), *(
+        LLMResponse(content=f'paper_id={secret_id} [E1]') for _ in range(3))])
+    supervisor = Supervisor(model, SessionStore(fakeredis.FakeRedis(), tmp_path / 'unsafe.sqlite'))
+    supervisor.start('alice', 'session', '查询论文')
+    workflow = supervisor.resume('alice', 'session')
+    assert '无法安全展示' in workflow['result']
+    assert secret_id not in workflow['result']
+    assert secret_id not in workflow['tasks'][0]['result']
+    assert secret_id not in json.dumps(workflow['tasks'][0]['messages'], ensure_ascii=False)
